@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>XENEON Dashboard</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23010302'/%3E%3Ctext x='8' y='44' font-family='monospace' font-size='36' fill='%2339ff14'%3E&gt;_%3C/text%3E%3C/svg%3E">
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <div class="crt-overlay" aria-hidden="true"></div>
+    <main class="dashboard" aria-label="XENEON dashboard">
+      <section class="tile spark-tile" aria-label="DGX Sparks">
+        <div class="tile-kicker">DGX Sparks</div>
+        <div id="spark-hosts" class="spark-hosts"></div>
+      </section>
+
+      <section class="tile clock-tile" aria-label="Clock">
+        <div class="clock-accent clock-accent-left">
+          <div class="clock-temp-row">
+            <span id="clock-temp">--</span><span class="clock-temp-sep">/</span><span id="clock-temp-indoor" class="clock-temp-indoor">--</span><span class="clock-accent-deg">°</span>
+          </div>
+          <span id="clock-aqi" class="clock-aqi">AQI --</span>
+        </div>
+        <div class="clock-accent clock-accent-right">
+          <span id="clock-weekday">--</span>
+          <span id="clock-date">--</span>
+        </div>
+        <div class="clock-accent clock-accent-bottom-right">
+          <span id="github-commits-count">--</span>
+          <span class="clock-accent-label">Commits 30d</span>
+        </div>
+        <div class="clock-center-container">
+          <div class="clock-wrap">
+            <span class="clock-main" id="clock-main">--:--</span>
+            <span class="clock-stack">
+              <span id="clock-seconds">--</span>
+              <span id="clock-period">--</span>
+            </span>
+          </div>
+          <div class="clock-countdown" id="count-time">--:--:--</div>
+        </div>
+      </section>
+
+      <section class="tile system-tile" aria-label="System load">
+        <div class="tile-kicker">System</div>
+        <div class="sys-bars">
+          <article class="sys-bar cpu" style="--value: 0; --temp: 0">
+            <div class="sys-bar-label">CPU</div>
+            <div class="sys-bar-tracks">
+              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+              <div class="sys-bar-temp-track"></div>
+            </div>
+            <div class="sys-bar-value"><span id="cpu-value">--</span><small>%</small></div>
+            <div class="sys-bar-detail" id="cpu-detail">-- °C</div>
+          </article>
+          <article class="sys-bar gpu" style="--value: 0; --temp: 0">
+            <div class="sys-bar-label">GPU</div>
+            <div class="sys-bar-tracks">
+              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+              <div class="sys-bar-temp-track"></div>
+            </div>
+            <div class="sys-bar-value"><span id="gpu-value">--</span><small>%</small></div>
+            <div class="sys-bar-detail" id="gpu-detail">-- °C</div>
+          </article>
+          <article class="sys-bar vram" style="--value: 0">
+            <div class="sys-bar-label">VRAM</div>
+            <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+            <div class="sys-bar-value"><span id="vram-value">--</span><small>%</small></div>
+            <div class="sys-bar-detail" id="vram-detail">-- GB</div>
+          </article>
+          <article class="sys-bar ram" style="--value: 0">
+            <div class="sys-bar-label">RAM</div>
+            <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+            <div class="sys-bar-value"><span id="ram-value">--</span><small>%</small></div>
+            <div class="sys-bar-detail" id="ram-detail">-- GB</div>
+          </article>
+        </div>
+        <div class="system-footer">
+          <div class="node-control">
+            <span id="node-detail">Node: --</span>
+            <div class="node-actions" aria-label="Node process actions">
+              <button id="kill-dev-button" class="danger-button" type="button" data-kill-mode="dev" data-hold-ms="1250">
+                <span class="danger-fill" aria-hidden="true"></span>
+                <span class="danger-label">Kill Node</span>
+              </button>
+            </div>
+            <span id="node-status" class="node-status"></span>
+          </div>
+          <div class="sys-readouts">
+            <span id="net-detail" class="sys-readout"><span class="sys-readout-key">NET</span> ↓-- ↑-- Mbps</span>
+            <span id="nvme-detail" class="sys-readout"><span class="sys-readout-key">NVME</span> -- °C</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="tile dev-tile" aria-label="Annunciator panel">
+        <div class="tile-kicker">Annunciator</div>
+        <div class="annunciator-header">
+          <span id="annunciator-status" class="annunciator-status">--</span>
+          <span class="dev-header-actions">
+            <button id="sentry-resolve-button" class="danger-button resolve-button" type="button" data-hold-ms="1250" disabled>
+              <span class="danger-fill" aria-hidden="true"></span>
+              <span class="danger-label">Resolve All</span>
+            </button>
+            <span id="sentry-badge" class="dev-badge">--</span>
+          </span>
+        </div>
+        <div id="annunciator-grid" class="annunciator-grid"></div>
+        <div id="agents-section" class="agents-section">
+          <div class="agents-header">
+            <span class="agents-title">Agents</span>
+            <span id="agents-summary" class="agents-summary">--</span>
+          </div>
+          <ul id="agents-list" class="agents-list"></ul>
+        </div>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

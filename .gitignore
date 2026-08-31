@@ -1,0 +1,18 @@
+# Local credentials and machine-specific settings
+.env
+.env.*
+!.env.example
+config.json
+
+# Python and editor state
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Retired iCUE tooling and packages are not part of this repository
+.antigravitycli/
+*.icuewidget
+*.exe
