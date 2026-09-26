@@ -1080,11 +1080,24 @@ GIB = 1024 ** 3
 _spark_cpu_samples: dict[str, tuple[int, int]] = {}
 _spark_net_samples: dict[str, tuple[float, int, int]] = {}
 
+# Each Spark gets one long-lived SSH session that reruns SPARK_REMOTE_COMMAND
+# every poll interval and ends each sample with SPARK_SAMPLE_END. A fresh login
+# per poll grew polkitd on the Sparks by about 5 KB per login (about 90 MB a
+# day at a 5 s poll); one open session costs one login.
+SPARK_SAMPLE_END = "@@spark-sample-end@@"
+
 # A model load on the Spark starves sshd (128 GB unified memory under reclaim
-# pressure), so a fresh handshake can fail even though the box is fine. Require
-# this many consecutive failed polls before believing "offline"; until then the
-# last good snapshot keeps serving, flagged stale.
+# pressure), so a fresh handshake can fail even though the box is fine; an open
+# session usually keeps delivering. After SPARK_OFFLINE_AFTER silent poll
+# intervals the last good snapshot is flagged stale; after
+# SPARK_OFFLINE_SECONDS it is replaced by an offline one. A session silent for
+# SPARK_RESTART_SECONDS is replaced. A session shorter than
+# SPARK_HEALTHY_SESSION_SECONDS waits the offline interval before reconnecting,
+# so a flapping host cannot churn logins.
 SPARK_OFFLINE_AFTER = 3
+SPARK_OFFLINE_SECONDS = 45
+SPARK_RESTART_SECONDS = 60
+SPARK_HEALTHY_SESSION_SECONDS = 60
 
 
 def _spark_cpu_percent(host: str, stat_line: str) -> float | None:
@@ -1120,8 +1133,8 @@ def _spark_net_mbps(host: str, rx_bytes: int, tx_bytes: int) -> tuple[float, flo
     return round(down, 1), round(up, 1)
 
 
-def fetch_spark_snapshot(host: str) -> dict[str, Any]:
-    base: dict[str, Any] = {
+def _empty_spark_snapshot(host: str, error: str | None = None) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {
         "ok": False,
         "host": host,
         "cpuPercent": None,
@@ -1136,24 +1149,13 @@ def fetch_spark_snapshot(host: str) -> dict[str, Any]:
         "netUpMbps": None,
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
-    try:
-        output = subprocess.check_output(
-            [
-                "ssh",
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=8",
-                "-o", "StrictHostKeyChecking=accept-new",
-                host,
-                SPARK_REMOTE_COMMAND,
-            ],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-        )
-    except Exception as error:
-        base["error"] = type(error).__name__
-        return base
+    if error:
+        snapshot["error"] = error
+    return snapshot
 
+
+def parse_spark_output(host: str, output: str) -> dict[str, Any]:
+    base = _empty_spark_snapshot(host)
     try:
         thermal_millideg: list[int] = []
         gpu_mem_mib = 0.0
@@ -1227,22 +1229,78 @@ def fetch_spark_snapshot(host: str) -> dict[str, Any]:
     return base
 
 
-def spark_poll_loop(host: str, interval: int, offline_interval: int) -> None:
-    failures = 0
-    while True:
-        snapshot = fetch_spark_snapshot(host)
-        with _spark_lock:
-            previous = _spark_snapshots.get(host)
-            if snapshot["ok"]:
-                failures = 0
+def spark_stream_command(host: str, interval: int) -> list[str]:
+    return [
+        "ssh", "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+        host,
+        f"while :; do {SPARK_REMOTE_COMMAND}; echo {SPARK_SAMPLE_END}; sleep {interval}; done",
+    ]
+
+
+def read_spark_stream(host: str, stream: Any, state: dict[str, Any]) -> None:
+    lines: list[str] = []
+    for line in stream:
+        if line.strip() != SPARK_SAMPLE_END:
+            lines.append(line)
+            continue
+        snapshot = parse_spark_output(host, "".join(lines))
+        lines = []
+        if snapshot["ok"]:
+            state["lastOk"] = time.monotonic()
+            with _spark_lock:
                 _spark_snapshots[host] = snapshot
+
+
+def age_spark_snapshot(host: str, state: dict[str, Any], interval: int) -> None:
+    silent = time.monotonic() - state["lastOk"]
+    with _spark_lock:
+        current = _spark_snapshots.get(host)
+        if silent > SPARK_OFFLINE_SECONDS:
+            if current is None or current.get("ok") or current.get("error") != state["error"]:
+                _spark_snapshots[host] = _empty_spark_snapshot(host, state["error"])
+        elif silent > interval * SPARK_OFFLINE_AFTER and current is not None and current.get("ok"):
+            current["stale"] = True
+
+
+def spark_poll_loop(host: str, interval: int, offline_interval: int) -> None:
+    command = spark_stream_command(host, interval)
+    state: dict[str, Any] = {"lastOk": time.monotonic(), "error": "Starting up"}
+    while True:
+        started = time.monotonic()
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True,
+            )
+        except OSError as error:
+            state["error"] = type(error).__name__
+        else:
+            reader = threading.Thread(
+                target=read_spark_stream, args=(host, process.stdout, state), daemon=True
+            )
+            reader.start()
+            killed = False
+            while process.poll() is None:
+                time.sleep(1)
+                age_spark_snapshot(host, state, interval)
+                if time.monotonic() - max(state["lastOk"], started) > SPARK_RESTART_SECONDS:
+                    killed = True
+                    process.kill()
+            reader.join(timeout=5)
+            if killed:
+                state["error"] = "No samples"
             else:
-                failures += 1
-                if previous is not None and previous.get("ok") and failures < SPARK_OFFLINE_AFTER:
-                    previous["stale"] = True
-                else:
-                    _spark_snapshots[host] = snapshot
-        time.sleep(interval if failures < SPARK_OFFLINE_AFTER else offline_interval)
+                state["error"] = "Disconnected" if state["lastOk"] >= started else "Unreachable"
+        healthy = time.monotonic() - started > SPARK_HEALTHY_SESSION_SECONDS
+        deadline = time.monotonic() + (interval if healthy else offline_interval)
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            age_spark_snapshot(host, state, interval)
 
 
 def start_spark_pollers(config: dict[str, Any]) -> None:
