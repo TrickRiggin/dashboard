@@ -25,10 +25,20 @@ class LoopbackBindTests(unittest.TestCase):
 class PublicDefaultsTests(unittest.TestCase):
     def test_defaults_do_not_enable_remote_hosts(self) -> None:
         self.assertEqual(server.DEFAULT_CONFIG["spark"]["hosts"], [])
+        self.assertEqual(server.DEFAULT_CONFIG["headnode"]["host"], "")
 
     def test_default_server_is_loopback_only(self) -> None:
         host = str(server.DEFAULT_CONFIG["server"]["host"])
         self.assertTrue(server.is_loopback_bind_host(host))
+
+    def test_github_success_cache_is_ten_minutes(self) -> None:
+        self.assertEqual(server.GITHUB_CACHE_SECONDS, 600)
+
+    def test_github_commit_query_uses_authenticated_committer(self) -> None:
+        self.assertEqual(
+            server._github_commit_search_query("TrickRiggin", "2026-08-02"),
+            "committer:TrickRiggin committer-date:>=2026-08-02",
+        )
 
 
 class HttpSmokeTests(unittest.TestCase):
@@ -52,6 +62,11 @@ class HttpSmokeTests(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base_url}/api/config", timeout=2) as response:
             payload = json.load(response)
         self.assertEqual(payload["location"]["name"], "San Francisco")
+
+    def test_retired_agents_api_is_not_exposed(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(f"{self.base_url}/api/agents", timeout=2)
+        self.assertEqual(caught.exception.code, 404)
 
     def test_retired_todo_api_is_not_exposed(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as caught:

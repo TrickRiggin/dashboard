@@ -41,6 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "pollSeconds": 5,
         "offlinePollSeconds": 30,
     },
+    "headnode": {"host": "", "pollSeconds": 5, "offlinePollSeconds": 30},
 }
 
 _last_cpu_sample: tuple[float, int, int] | None = None
@@ -51,6 +52,9 @@ _node_cache: tuple[float, dict[str, Any]] | None = None
 _node_process_cache: tuple[float, list[dict[str, Any]]] | None = None
 _dev_cache: tuple[float, dict[str, Any]] | None = None
 _github_username: str | None = None
+GITHUB_CACHE_SECONDS = 600
+_github_cache: tuple[float, dict[str, Any]] | None = None
+_github_retry_after = 0.0
 _net_samples: dict[int, tuple[float, int, int]] = {}
 LIBRE_HARDWARE_MONITOR_URL = "http://127.0.0.1:8085/data.json"
 # Match the CPU source the fan curves use:
@@ -1331,238 +1335,135 @@ def get_spark_snapshots() -> dict[str, Any]:
         }
 
 
-# ---------------------------------------------------------------------------
-# Agent sessions — Claude Code and Codex CLI both journal every session as
-# JSONL under the user profile. Files are parsed incrementally (byte offsets
-# cached per file) and token usage is bucketed by local calendar day, so
-# "today" survives midnight rollover without re-reading multi-MB transcripts.
-# ---------------------------------------------------------------------------
-CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
-CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
-_agents_cache: tuple[float, dict[str, Any]] | None = None
-_claude_session_cache: dict[str, dict[str, Any]] = {}
-_codex_session_cache: dict[str, dict[str, Any]] = {}
+# Read-only Linux collection over the existing OpenSSH alias. Python is sent
+# on stdin; no agent, package installation, or remote file is required.
+HEADNODE_REMOTE_SCRIPT = r"""
+import json, os
+from pathlib import Path
 
+def read(path):
+    return Path(path).read_text().strip()
 
-def _local_midnight_epoch() -> float:
-    now = datetime.now().astimezone()
-    return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-
-
-def _local_day_from_iso(ts: object) -> str | None:
+memory = {line.split(':')[0]: int(line.split()[1]) * 1024
+          for line in read('/proc/meminfo').splitlines()}
+disk = os.statvfs('/')
+net = {}
+for nic in Path('/sys/class/net').iterdir():
+    if not (nic / 'device').exists():
+        continue  # Only physical NICs: avoid counting Docker/Tailscale twice.
     try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone().date().isoformat()
-    except Exception:
-        return None
-
-
-def _read_new_lines(path: Path, entry: dict[str, Any]) -> list[str]:
-    """Return complete lines appended since the last read, tracking a byte
-    offset per file. A trailing partial line (mid-write) is left for the next
-    pass."""
-    try:
-        size = path.stat().st_size
+        net[nic.name] = [int(read(nic / 'statistics/rx_bytes')),
+                         int(read(nic / 'statistics/tx_bytes'))]
     except OSError:
-        return []
-    if entry.get("scannedSize") == size:
-        return []
-    offset = int(entry.get("offset", 0))
-    if size < offset:
-        # Truncated/replaced file — start over.
-        offset = 0
-        entry["days"] = {}
+        pass
+temperatures = []
+for sensor in Path('/sys/class/hwmon').glob('hwmon*'):
     try:
-        with path.open("rb") as fh:
-            fh.seek(offset)
-            data = fh.read()
-    except OSError:
-        return []
-    entry["scannedSize"] = size
-    cut = data.rfind(b"\n")
-    if cut < 0:
-        return []
-    entry["offset"] = offset + cut + 1
-    return data[: cut + 1].decode("utf-8", "replace").splitlines()
-
-
-def _collect_claude_sessions(today: str, midnight: float) -> list[dict[str, Any]]:
-    if not CLAUDE_PROJECTS_DIR.exists():
-        return []
-
-    for path in CLAUDE_PROJECTS_DIR.rglob("*.jsonl"):
-        key = str(path)
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
+        driver = read(sensor / 'name')
+        if driver not in ('k10temp', 'coretemp'):
             continue
-        entry = _claude_session_cache.get(key)
-        if entry is None:
-            if mtime < midnight:
-                # Untouched today — can't contain today's tokens, skip parsing.
-                continue
-            entry = {"offset": 0, "days": {}, "cwd": None, "model": None}
-            _claude_session_cache[key] = entry
-        entry["mtime"] = mtime
+        for label in sensor.glob('temp*_label'):
+            if read(label) == 'Tctl' or read(label).startswith('Package id'):
+                temperatures.append(float(read(str(label).replace('_label', '_input'))) / 1000)
+    except (OSError, ValueError):
+        pass
+print(json.dumps({
+    'bootId': read('/proc/sys/kernel/random/boot_id'),
+    'uptimeSeconds': float(read('/proc/uptime').split()[0]),
+    'cpuTicks': [int(v) for v in read('/proc/stat').splitlines()[0].split()[1:9]],
+    'cpuThreads': os.cpu_count(),
+    'cpuTempC': max(temperatures) if temperatures else None,
+    'memTotalBytes': memory['MemTotal'],
+    'memAvailableBytes': memory['MemAvailable'],
+    'diskTotalBytes': disk.f_blocks * disk.f_frsize,
+    'diskUsedBytes': (disk.f_blocks - disk.f_bfree) * disk.f_frsize,
+    'diskAvailableBytes': disk.f_bavail * disk.f_frsize,
+    'net': net,
+}))
+"""
 
-        for line in _read_new_lines(path, entry):
-            if entry["cwd"] is None and '"cwd"' in line:
-                try:
-                    cwd = json.loads(line).get("cwd")
-                    if cwd:
-                        entry["cwd"] = str(cwd)
-                except Exception:
-                    pass
-            if '"type":"assistant"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-                message = obj.get("message") or {}
-                usage = message.get("usage") or {}
-                day = _local_day_from_iso(obj.get("timestamp"))
-                if day is None:
-                    continue
-                bucket = entry["days"].setdefault(day, {"out": 0, "turns": 0})
-                bucket["out"] += int(usage.get("output_tokens") or 0)
-                bucket["turns"] += 1
-                model = message.get("model")
-                if model:
-                    entry["model"] = str(model)
-            except Exception:
-                continue
-
-    # Roll subagent transcripts (<project>/<session-id>/subagents/*.jsonl)
-    # up into their parent session's row.
-    rows: dict[str, dict[str, Any]] = {}
-    for key, entry in _claude_session_cache.items():
-        path = Path(key)
-        is_main = path.parent.parent == CLAUDE_PROJECTS_DIR
-        if is_main:
-            main_key = key
-        else:
-            session_dir = path.parent.parent
-            main_key = str(session_dir.parent / f"{session_dir.name}.jsonl")
-        row = rows.setdefault(
-            main_key,
-            {"source": "claude", "project": None, "model": None, "out": 0, "turns": 0, "mtime": 0.0},
-        )
-        bucket = entry.get("days", {}).get(today)
-        if bucket:
-            row["out"] += bucket["out"]
-            row["turns"] += bucket["turns"]
-        row["mtime"] = max(row["mtime"], float(entry.get("mtime") or 0))
-        if is_main:
-            cwd = entry.get("cwd")
-            if cwd:
-                row["project"] = Path(cwd).name
-            if entry.get("model"):
-                row["model"] = str(entry["model"]).removeprefix("claude-")
-    return [
-        {**row, "project": row["project"] or Path(main_key).parent.name}
-        for main_key, row in rows.items()
-        if row["mtime"] >= midnight or row["out"] > 0
-    ]
+_headnode_lock = threading.Lock()
+_headnode_snapshot: dict[str, Any] = {"ok": False, "configured": False, "host": ""}
 
 
-def _collect_codex_sessions(today: str, midnight: float) -> list[dict[str, Any]]:
-    if not CODEX_SESSIONS_DIR.exists():
-        return []
-
-    rows: list[dict[str, Any]] = []
-    for path in CODEX_SESSIONS_DIR.rglob("*.jsonl"):
-        key = str(path)
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        if mtime < midnight and key not in _codex_session_cache:
-            continue
-        entry = _codex_session_cache.setdefault(key, {"offset": 0, "days": {}, "cwd": None})
-        entry["mtime"] = mtime
-
-        for line in _read_new_lines(path, entry):
-            if entry["cwd"] is None and '"session_meta"' in line:
-                try:
-                    cwd = (json.loads(line).get("payload") or {}).get("cwd")
-                    if cwd:
-                        entry["cwd"] = str(cwd)
-                except Exception:
-                    pass
-            if '"token_count"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-                info = (obj.get("payload") or {}).get("info") or {}
-                total = (info.get("total_token_usage") or {}).get("output_tokens")
-                last = int((info.get("last_token_usage") or {}).get("output_tokens") or 0)
-                day = _local_day_from_iso(obj.get("timestamp"))
-                if total is None or day is None:
-                    continue
-                # Codex totals are cumulative per session, so today's usage is
-                # (latest total) - (total just before today's first event).
-                bucket = entry["days"].setdefault(
-                    day, {"baseline": max(0, int(total) - last), "final": int(total), "turns": 0}
-                )
-                bucket["final"] = int(total)
-                bucket["turns"] += 1
-            except Exception:
-                continue
-
-        bucket = entry.get("days", {}).get(today)
-        out_today = max(0, bucket["final"] - bucket["baseline"]) if bucket else 0
-        if mtime < midnight and out_today == 0:
-            continue
-        cwd = entry.get("cwd")
-        rows.append(
-            {
-                "source": "codex",
-                "project": Path(cwd).name if cwd else "codex",
-                "model": "codex",
-                "out": out_today,
-                "turns": bucket["turns"] if bucket else 0,
-                "mtime": mtime,
-            }
-        )
-    return rows
-
-
-def get_agents_snapshot() -> dict[str, Any]:
-    global _agents_cache
-
-    now = time.monotonic()
-    if _agents_cache and now - _agents_cache[0] < 20:
-        return _agents_cache[1]
-
-    today = datetime.now().astimezone().date().isoformat()
-    midnight = _local_midnight_epoch()
-    rows: list[dict[str, Any]] = []
-    for collect in (_collect_claude_sessions, _collect_codex_sessions):
-        try:
-            rows.extend(collect(today, midnight))
-        except Exception:
-            pass
-
-    rows.sort(key=lambda row: row["mtime"], reverse=True)
-    wall_now = time.time()
-    sessions = [
-        {
-            "source": row["source"],
-            "project": row["project"],
-            "model": row["model"] or row["source"],
-            "outputTokensToday": row["out"],
-            "turnsToday": row["turns"],
-            "ageSeconds": max(0, round(wall_now - row["mtime"])),
-        }
-        for row in rows[:8]
-    ]
-    snapshot = {
-        "sessions": sessions,
-        "totalSessionsToday": len(rows),
-        "totalOutputTokensToday": sum(row["out"] for row in rows),
-        "totalTurnsToday": sum(row["turns"] for row in rows),
-        "updatedAt": datetime.now(timezone.utc).isoformat(),
+def parse_headnode_sample(raw: dict[str, Any], previous: dict[str, Any] | None) -> dict[str, Any]:
+    total = raw["memTotalBytes"]
+    available = raw["memAvailableBytes"]
+    ticks = raw["cpuTicks"]
+    disk_used, disk_available = raw["diskUsedBytes"], raw["diskAvailableBytes"]
+    if not (0 <= available <= total and total > 0 and len(ticks) == 8
+            and disk_used >= 0 and disk_available >= 0 and raw["diskTotalBytes"] > 0):
+        raise ValueError("Incomplete system sample")
+    cpu = down = up = None
+    # Remote uptime provides elapsed time and boot ID detects rebooted counters.
+    if previous and previous["bootId"] == raw["bootId"]:
+        elapsed = raw["uptimeSeconds"] - previous["uptimeSeconds"]
+        delta = [new - old for new, old in zip(ticks, previous["cpuTicks"])]
+        if elapsed > 0 and min(delta) >= 0 and sum(delta) > 0:
+            cpu = round((1 - (delta[3] + delta[4]) / sum(delta)) * 100, 1)
+        if elapsed > 0 and raw["net"] and raw["net"].keys() == previous["net"].keys():
+            diffs = [[pair[i] - previous["net"][name][i] for i in (0, 1)]
+                     for name, pair in raw["net"].items()]
+            if all(min(pair) >= 0 for pair in diffs):
+                down, up = [round(sum(pair[i] for pair in diffs) * 8 / elapsed / 1e6, 1)
+                            for i in (0, 1)]
+    return {
+        "cpuPercent": cpu, "cpuTempC": raw.get("cpuTempC"), "cpuThreads": raw["cpuThreads"],
+        "memPercent": round((total - available) / total * 100, 1),
+        "memUsedGb": round((total - available) / GIB, 1), "memTotalGb": round(total / GIB, 1),
+        # Match df: reserved filesystem blocks are not available to ordinary users.
+        "diskPercent": round(disk_used / (disk_used + disk_available) * 100, 1)
+        if disk_used + disk_available else 0,
+        "diskAvailableGb": round(disk_available / GIB),
+        "netDownMbps": down, "netUpMbps": up,
+        "uptimeSeconds": int(raw["uptimeSeconds"]),
     }
-    _agents_cache = (now, snapshot)
-    return snapshot
+
+
+def fetch_headnode_snapshot(host: str, previous: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    snapshot: dict[str, Any] = {"ok": False, "configured": True, "host": host}
+    try:
+        output = subprocess.run(
+            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+             "-o", "StrictHostKeyChecking=yes", "--", host, "python3 -"],
+            input=HEADNODE_REMOTE_SCRIPT, text=True, encoding="utf-8",
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=True,
+        ).stdout
+        raw = json.loads(output)
+        snapshot.update(parse_headnode_sample(raw, previous))
+        snapshot.update(ok=True, updatedAt=datetime.now(timezone.utc).isoformat())
+        return snapshot, raw
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        snapshot["error"] = type(error).__name__
+        return snapshot, None
+
+
+def headnode_poll_loop(host: str, interval: int, offline_interval: int) -> None:
+    global _headnode_snapshot
+    previous = None
+    while True:
+        snapshot, previous = fetch_headnode_snapshot(host, previous)
+        snapshot["staleAfterSeconds"] = max(30, interval * 3)
+        with _headnode_lock:
+            _headnode_snapshot = snapshot
+        time.sleep(interval if snapshot["ok"] else offline_interval)
+
+
+def start_headnode_poller(config: dict[str, Any]) -> None:
+    global _headnode_snapshot
+    settings = config.get("headnode") or {}
+    host = str(settings.get("host") or "").strip()
+    with _headnode_lock:
+        _headnode_snapshot = {"ok": False, "configured": bool(host), "host": host, "error": "Starting up"}
+    if host:
+        interval = max(2, int(settings.get("pollSeconds", 5)))
+        offline_interval = max(interval, int(settings.get("offlinePollSeconds", 30)))
+        threading.Thread(target=headnode_poll_loop, args=(host, interval, offline_interval), daemon=True).start()
+
+
+def get_headnode_snapshot() -> dict[str, Any]:
+    with _headnode_lock:
+        return dict(_headnode_snapshot)
 
 
 def get_system_snapshot() -> dict[str, Any]:
@@ -1751,8 +1652,18 @@ def get_vercel_snapshot(token: str, team_id: str) -> dict[str, Any]:
     return vercel_data
 
 
+def _github_commit_search_query(username: str, since_date: str) -> str:
+    return f"committer:{username} committer-date:>={since_date}"
+
+
+def _github_stale_or_error(error: str) -> dict[str, Any]:
+    if _github_cache:
+        return {**_github_cache[1], "stale": True}
+    return {"ok": False, "commits": 0, "error": error}
+
+
 def get_dev_snapshot() -> dict[str, Any]:
-    global _dev_cache, _github_username
+    global _dev_cache, _github_username, _github_cache, _github_retry_after
     now = time.monotonic()
 
     # Load quiet hours configuration
@@ -1958,7 +1869,14 @@ def get_dev_snapshot() -> dict[str, Any]:
         vercel_data["error"] = "Vercel credentials missing"
 
     # Fetch GitHub
-    if github_token:
+    if _github_cache and now - _github_cache[0] < GITHUB_CACHE_SECONDS:
+        github_data = dict(_github_cache[1])
+    elif now < _github_retry_after:
+        if _github_cache:
+            github_data = {**_github_cache[1], "stale": True}
+        else:
+            github_data["error"] = "GitHub temporarily throttled"
+    elif github_token:
         try:
             if not _github_username:
                 req = urllib.request.Request(
@@ -1976,7 +1894,10 @@ def get_dev_snapshot() -> dict[str, Any]:
             
             if _github_username:
                 since_date = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
-                query = f"author:{_github_username} author-date:>={since_date}"
+                # Agent-authored commits can use unlinked author identities while
+                # still being pushed by the authenticated GitHub account. The
+                # committer qualifier matches the account that published them.
+                query = _github_commit_search_query(_github_username, since_date)
                 search_url = "https://api.github.com/search/commits?q=" + urllib.parse.quote(query)
                 
                 req = urllib.request.Request(
@@ -1990,19 +1911,30 @@ def get_dev_snapshot() -> dict[str, Any]:
                 )
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     search_res = json.loads(resp.read().decode("utf-8"))
+                    if search_res.get("incomplete_results"):
+                        _github_retry_after = now + 120
+                        raise RuntimeError("GitHub search temporarily incomplete")
                     github_data = {
                         "ok": True,
                         "commits": search_res.get("total_count", 0),
                         "username": _github_username
                     }
+                    _github_cache = (now, dict(github_data))
             else:
                 github_data["error"] = "Could not resolve username"
         except urllib.error.HTTPError as he:
-            github_data["error"] = f"HTTP {he.code}: {he.reason}"
+            if he.code == 403:
+                retry_header = he.headers.get("Retry-After") if he.headers else None
+                try:
+                    retry_seconds = max(60, int(retry_header or 120))
+                except ValueError:
+                    retry_seconds = 120
+                _github_retry_after = now + retry_seconds
+            github_data = _github_stale_or_error(f"HTTP {he.code}: {he.reason}")
         except urllib.error.URLError as ue:
-            github_data["error"] = f"Network: {ue.reason}"
+            github_data = _github_stale_or_error(f"Network: {ue.reason}")
         except Exception as e:
-            github_data["error"] = str(e)
+            github_data = _github_stale_or_error(str(e))
     else:
         github_data["error"] = "GitHub credentials missing"
 
@@ -2124,8 +2056,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/spark":
             self.send_json(get_spark_snapshots())
             return
-        if path == "/api/agents":
-            self.send_json(get_agents_snapshot())
+        if path == "/api/headnode":
+            self.send_json(get_headnode_snapshot())
             return
         self.serve_static(path)
 
@@ -2210,6 +2142,7 @@ def main() -> None:
     server = ThreadingHTTPServer((host, port), DashboardHandler)
     server.config = config  # type: ignore[attr-defined]
     start_spark_pollers(config)
+    start_headnode_poller(config)
     start_antec_display()
     print(f"XENEON dashboard running at http://{host}:{port}/")
     server.serve_forever()

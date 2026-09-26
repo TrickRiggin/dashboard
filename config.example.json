@@ -26,5 +26,10 @@
     "hosts": [],
     "pollSeconds": 5,
     "offlinePollSeconds": 30
+  },
+  "headnode": {
+    "host": "",
+    "pollSeconds": 5,
+    "offlinePollSeconds": 30
   }
 }

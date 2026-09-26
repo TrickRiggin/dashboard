@@ -107,13 +107,44 @@
           </span>
         </div>
         <div id="annunciator-grid" class="annunciator-grid"></div>
-        <div id="agents-section" class="agents-section">
-          <div class="agents-header">
-            <span class="agents-title">Agents</span>
-            <span id="agents-summary" class="agents-summary">--</span>
+        <section id="headnode-section" class="headnode-section" aria-label="Head node system monitor">
+          <div class="headnode-header">
+            <span id="headnode-name" class="headnode-title">Head node</span>
+            <span id="headnode-status" class="headnode-status">CONNECTING</span>
           </div>
-          <ul id="agents-list" class="agents-list"></ul>
-        </div>
+          <div class="headnode-meta">
+            <span id="headnode-hardware">Homelab head node</span>
+            <span id="headnode-uptime">UP --</span>
+          </div>
+          <div class="sys-bars">
+            <article class="sys-bar headnode-cpu cpu" style="--value: 0; --temp: 0">
+              <div class="sys-bar-label">CPU</div>
+              <div class="sys-bar-tracks">
+                <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+                <div class="sys-bar-temp-track"></div>
+              </div>
+              <div class="sys-bar-value"><span id="headnode-cpu-value">--</span><small>%</small></div>
+              <div id="headnode-cpu-detail" class="sys-bar-detail" title="CPU package / AMD Tctl temperature">-- °C</div>
+            </article>
+            <article class="sys-bar headnode-ram ram" style="--value: 0">
+              <div class="sys-bar-label">RAM</div>
+              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+              <div class="sys-bar-value"><span id="headnode-ram-value">--</span><small>%</small></div>
+              <div id="headnode-ram-detail" class="sys-bar-detail">-- GiB</div>
+            </article>
+            <article class="sys-bar headnode-disk" style="--value: 0">
+              <div class="sys-bar-label" title="Root filesystem (/)">DISK</div>
+              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+              <div class="sys-bar-value"><span id="headnode-disk-value">--</span><small>%</small></div>
+              <div id="headnode-disk-detail" class="sys-bar-detail">-- GiB free</div>
+            </article>
+          </div>
+          <div class="headnode-footer">
+            <span class="sys-readout-key">NET</span>
+            <span id="headnode-net">↓-- ↑-- Mbps</span>
+            <span id="headnode-updated">Waiting for sample</span>
+          </div>
+        </section>
       </section>
     </main>
     <script src="/app.js"></script>

@@ -627,73 +627,67 @@ async function updateSpark() {
   }
 }
 
-function formatTokens(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return "--";
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
-  return String(n);
-}
-
-function formatAge(seconds) {
-  if (seconds < 90) return `${Math.max(0, Math.round(seconds))}s`;
-  if (seconds < 5400) return `${Math.round(seconds / 60)}m`;
-  return `${Math.round(seconds / 3600)}h`;
-}
-
-async function updateAgents() {
-  try {
-    const data = await fetchJson("/api/agents");
-    setText(
-      "agents-summary",
-      `${data.totalSessionsToday} today · ${formatTokens(data.totalOutputTokensToday)} out · ${data.totalTurnsToday} turns`
-    );
-
-    const list = $("agents-list");
-    if (!list) return;
-    list.innerHTML = "";
-    if (!data.sessions?.length) {
-      const empty = document.createElement("li");
-      empty.className = "agents-empty";
-      empty.textContent = "// no sessions";
-      list.appendChild(empty);
-      return;
-    }
-    data.sessions.forEach((session) => {
-      const li = document.createElement("li");
-      const age = session.ageSeconds ?? Infinity;
-      const stateClass = age < 120 ? "active" : age < 900 ? "recent" : "idle";
-      li.className = `agent-row ${stateClass}`;
-
-      const dot = document.createElement("span");
-      dot.className = "agent-dot";
-      li.appendChild(dot);
-
-      const name = document.createElement("span");
-      name.className = "agent-name";
-      name.textContent = session.project || "unknown";
-      li.appendChild(name);
-
-      const model = document.createElement("span");
-      model.className = "agent-model";
-      model.textContent = session.model || session.source;
-      li.appendChild(model);
-
-      const tokens = document.createElement("span");
-      tokens.className = "agent-tokens";
-      tokens.textContent = `${formatTokens(session.outputTokensToday)} out`;
-      li.appendChild(tokens);
-
-      const ageEl = document.createElement("span");
-      ageEl.className = "agent-age";
-      ageEl.textContent = formatAge(age);
-      li.appendChild(ageEl);
-
-      list.appendChild(li);
-    });
-  } catch {
-    setText("agents-summary", "offline");
+function clearHeadnode(status, detail) {
+  $("headnode-section").classList.add("offline");
+  setText("headnode-status", status);
+  setText("headnode-hardware", "Homelab head node");
+  setText("headnode-uptime", "UP --");
+  setText("headnode-net", "↓-- ↑-- Mbps");
+  setText("headnode-updated", detail);
+  for (const metric of ["cpu", "ram", "disk"]) {
+    setText(`headnode-${metric}-value`, "--");
+    setGauge(`.headnode-${metric}`, 0);
+    sparkHistory.delete(`.headnode-${metric}`);
+    document.querySelector(`.headnode-${metric} .sys-bar-sparkline`)?.remove();
   }
+  setTemp(".headnode-cpu", 0);
+  setText("headnode-cpu-detail", "-- °C");
+  setText("headnode-ram-detail", "-- GiB");
+  setText("headnode-disk-detail", "-- GiB free");
+}
+
+async function updateHeadnode() {
+  try {
+    const data = await fetchJson("/api/headnode");
+    const label = data.host || "Head node";
+    setText("headnode-name", label);
+    if (!data.configured) {
+      clearHeadnode("NOT CONFIGURED", "Set headnode.host in config.json");
+      state.alerts.delete("headnode");
+    } else if (!data.ok || !data.updatedAt || Date.now() - Date.parse(data.updatedAt) > (data.staleAfterSeconds ?? 60) * 1000) {
+      const starting = data.error === "Starting up";
+      clearHeadnode(starting ? "CONNECTING" : "OFFLINE", starting ? "Waiting for sample" : "SSH unavailable · retrying");
+      state.alerts.set("headnode", { label, level: "amber", detail: starting ? "connecting" : "offline", order: 33 });
+    } else {
+      $("headnode-section").classList.remove("offline");
+      setText("headnode-status", "ONLINE");
+      setText("headnode-hardware", `Head node · ${data.cpuThreads} threads`);
+      const hours = Math.floor(data.uptimeSeconds / 3600);
+      setText("headnode-uptime", `UP ${Math.floor(hours / 24)}d ${hours % 24}h`);
+      for (const [metric, value] of [["cpu", data.cpuPercent], ["ram", data.memPercent], ["disk", data.diskPercent]]) {
+        setText(`headnode-${metric}-value`, value == null ? "--" : Math.round(value));
+        setGauge(`.headnode-${metric}`, value ?? 0);
+        if (value != null) pushSpark(`.headnode-${metric}`, value);
+      }
+      setTemp(".headnode-cpu", data.cpuTempC);
+      setText("headnode-cpu-detail", data.cpuTempC == null ? "-- °C" : `${Math.round(data.cpuTempC)} °C`);
+      setText("headnode-ram-detail", `${data.memUsedGb} / ${data.memTotalGb} GiB`);
+      setText("headnode-disk-detail", `${data.diskAvailableGb} GiB free`);
+      setText("headnode-net", `↓${data.netDownMbps ?? "--"} ↑${data.netUpMbps ?? "--"} Mbps`);
+      setText("headnode-updated", `Updated ${new Date(data.updatedAt).toLocaleTimeString([], { hour12: false })}`);
+      const hot = data.cpuTempC >= 90;
+      const full = data.diskPercent >= 90 || data.memPercent >= 90;
+      state.alerts.set("headnode", {
+        label, order: 33,
+        level: data.cpuTempC >= 100 || data.diskPercent >= 97 || data.memPercent >= 97 ? "red" : hot || full ? "amber" : "off",
+        detail: hot ? `CPU ${Math.round(data.cpuTempC)} °C` : data.diskPercent >= 90 ? "disk nearly full" : full ? "RAM nearly full" : "",
+      });
+    }
+  } catch {
+    clearHeadnode("OFFLINE", "Monitor unavailable · retrying");
+    state.alerts.set("headnode", { label: $("headnode-name").textContent, level: "amber", detail: "no feed", order: 33 });
+  }
+  renderAnnunciator();
 }
 
 function clearNodeKill(button) {
@@ -952,14 +946,14 @@ async function init() {
   initSentryResolveButton();
   updateDevCorner();
   updateSpark();
-  updateAgents();
+  updateHeadnode();
 
   setInterval(updateClock, 1000);
   setInterval(updateSystem, 1500);
   setInterval(updateSpark, 5000);
   setInterval(updateWeather, 10 * 60 * 1000);
   setInterval(updateDevCorner, 30 * 1000);
-  setInterval(updateAgents, 30 * 1000);
+  setInterval(updateHeadnode, 5000);
 }
 
 init();

@@ -50,6 +50,8 @@ Copy `config.example.json` to `config.json`, then edit the local copy. `config.j
 
 `spark.hosts` accepts OpenSSH host aliases such as `my-spark`. The dashboard calls the system `ssh` client; it does not read, store, or ship SSH keys or SSH configuration.
 
+`headnode.host` accepts a Linux head node SSH alias. Set it in your local config (blank disables polling). The host needs Python 3, key-based SSH access, and an already trusted SSH host key. It reports CPU load/package temperature, RAM excluding reclaimable cache, root filesystem usage, physical-NIC traffic, and uptime. Polling runs every 5 seconds, backing off to 30 seconds when offline. No remote files or packages are installed.
+
 Optional provider credentials live in `.env`, which is also ignored:
 
 | Integration | Variables |
@@ -63,7 +65,7 @@ Missing credentials simply leave the corresponding panel offline.
 
 ## Safety
 
-The server refuses to bind to anything except an IPv4 loopback address or `localhost`. That guard is intentional: the dashboard can terminate local Node.js processes, resolve Sentry issues, and display local agent-session metadata.
+The server refuses to bind to anything except an IPv4 loopback address or `localhost`. That guard is intentional: the dashboard can terminate local Node.js processes, resolve Sentry issues, and read remote hardware statistics.
 
 The Node and Sentry actions require a deliberate hold gesture in the UI and a dashboard-specific request header. Those are operator safeguards, not authentication. Do not remove the loopback restriction unless you also add real authentication and transport security.
 
