@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import subprocess
@@ -19,6 +20,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
 CONFIG_PATH = ROOT / "config.json"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 mimetypes.add_type("font/woff2", ".woff2")
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -61,7 +63,7 @@ LIBRE_HARDWARE_MONITOR_URL = "http://127.0.0.1:8085/data.json"
 # AMD Ryzen 9 9950X3D / CCDs Average (Tdie). Tctl (temperature/2) reads the
 # instantaneous hottest spot and spikes ~10° above the die average on
 # single-core boost bursts — alarming to look at, useless for cooling.
-PREFERRED_CPU_TEMPERATURE_SENSOR_ID = "/amdcpu/0/temperature/6"
+PREFERRED_CPU_TEMPERATURE_LABEL = "ccds average (tdie)"
 CPU_PACKAGE_POWER_SENSOR_ID = "/amdcpu/0/power/0"
 # The board header LHM labels "CPU Socket" has its thermistor physically
 # routed to the bottom intake, barely inside the case — it reads intake air,
@@ -364,7 +366,7 @@ def get_lhm_cpu_temperature_c() -> float | None:
 
         label = str(node.get("Text") or "")
         lower_path = path.lower()
-        lower_label = label.lower()
+        lower_label = label.strip().lower()
         if "distance to tjmax" in lower_label or "gpu" in lower_path:
             continue
         if value <= 0:
@@ -373,11 +375,12 @@ def get_lhm_cpu_temperature_c() -> float | None:
             # reading on a live CPU, so don't let them outscore real sensors.
             continue
 
-        # LibreHardwareMonitor exposes stable sensor identifiers. Use the same
-        # source as FanControl instead of guessing from labels; the 9950X3D's
-        # Core (Tctl/Tdie) reading spikes well above the CCD average that
-        # actually drives the cooling curves.
-        if str(node.get("SensorId") or "") == PREFERRED_CPU_TEMPERATURE_SENSOR_ID:
+        # AMD temperature indices change between LHM versions. Match the
+        # semantic label within AMD CPU sensors so we keep FanControl's CCD
+        # average rather than a per-core reading or the spikier Tctl value.
+        sensor_id = str(node.get("SensorId") or "").lower()
+        if (sensor_id.startswith("/amdcpu/") and "/temperature/" in sensor_id
+                and lower_label == PREFERRED_CPU_TEMPERATURE_LABEL):
             return round(value, 1)
 
         score = 0
@@ -386,7 +389,7 @@ def get_lhm_cpu_temperature_c() -> float | None:
         if lower_label == "cpu package":
             score += 100
         elif lower_label.startswith("core (tctl"):
-            # Useful fallback on Ryzen systems when the pinned sensor is absent.
+            # Useful fallback on Ryzen systems when the CCD average is absent.
             score += 95
         elif lower_label == "core max":
             score += 90
@@ -445,6 +448,7 @@ foreach ($namespace in $namespaces) {
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=3,
+            creationflags=CREATE_NO_WINDOW,
         ).strip()
         value = float(output.splitlines()[0]) if output else None
     except Exception:
@@ -475,16 +479,19 @@ def get_lhm_ambient_temperature_c() -> float | None:
 
 
 def get_lhm_nvme_temperature_c() -> float | None:
-    # "Composite Temperature" is the drive's official NVMe reading; take the
-    # hottest one if there's ever more than one drive.
+    # LHM renamed the primary NVMe reading from "Composite Temperature" to
+    # "Temperature". Index 0 is the primary; ignore auxiliary sensors and
+    # warning/critical thresholds, then take the hottest drive.
     payload = _fetch_lhm_payload()
     if payload is None:
         return None
     hottest: float | None = None
     for _path, node in _walk_lhm_nodes(payload):
-        if not str(node.get("SensorId") or "").startswith("/nvme/"):
+        sensor_id = str(node.get("SensorId") or "").lower().split("/")
+        if (len(sensor_id) != 5 or sensor_id[1] != "nvme"
+                or not sensor_id[2].isdigit() or sensor_id[3:] != ["temperature", "0"]):
             continue
-        if str(node.get("Text") or "").strip().lower() != "composite temperature":
+        if str(node.get("Text") or "").strip().lower() not in {"composite temperature", "temperature"}:
             continue
         value = _temperature_from_lhm_value(node.get("Value"))
         if value is not None and (hottest is None or value > hottest):
@@ -534,26 +541,37 @@ def get_gpu_snapshot() -> dict[str, float | int | None]:
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2,
+            creationflags=CREATE_NO_WINDOW,
         )
         first_line = output.strip().splitlines()[0]
         parts = [part.strip() for part in first_line.split(",")]
-        gpu_load, temp, used_memory, total_memory = [int(part) for part in parts[:4]]
 
-        def _watts(text: str) -> float | None:
+        def _number(index: int) -> float | None:
+            if index >= len(parts):
+                return None
             try:
-                return float(text)
+                value = float(parts[index])
             except ValueError:
                 return None  # nvidia-smi reports "[N/A]" on some boards
+            return value if math.isfinite(value) and value >= 0 else None
 
-        memory_percent = (used_memory / total_memory * 100) if total_memory else 0
+        # Driver releases can add decimal precision (including temperature).
+        # An unsupported reading must not discard the other GPU metrics.
+        gpu_load, temp, used_memory, total_memory = [_number(i) for i in range(4)]
+        memory_percent = (
+            round(used_memory / total_memory * 100, 1)
+            if used_memory is not None and total_memory is not None and total_memory > 0
+            else None
+        )
+
         return {
             "gpuPercent": gpu_load,
-            "gpuTempC": temp,
+            "gpuTempC": temp if temp is not None else lhm_temps["core"],
             "gpuMemoryUsedMb": used_memory,
             "gpuMemoryTotalMb": total_memory,
-            "gpuMemoryPercent": round(memory_percent, 1),
-            "gpuPowerW": _watts(parts[4]) if len(parts) > 4 else None,
-            "gpuPowerLimitW": _watts(parts[5]) if len(parts) > 5 else None,
+            "gpuMemoryPercent": memory_percent,
+            "gpuPowerW": _number(4),
+            "gpuPowerLimitW": _number(5),
             **thermal_extras,
         }
     except Exception:
@@ -846,6 +864,7 @@ $processes | ConvertTo-Json -Compress
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=3,
+            creationflags=CREATE_NO_WINDOW,
         ).strip()
         if not output:
             processes: list[dict[str, Any]] = []
@@ -928,6 +947,7 @@ def kill_node_processes(mode: str = "dev") -> dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=CREATE_NO_WINDOW,
         )
         results.append(
             {
@@ -1280,6 +1300,7 @@ def spark_poll_loop(host: str, interval: int, offline_interval: int) -> None:
             process = subprocess.Popen(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True,
+                creationflags=CREATE_NO_WINDOW,
             )
         except OSError as error:
             state["error"] = type(error).__name__
@@ -1428,6 +1449,7 @@ def fetch_headnode_snapshot(host: str, previous: dict[str, Any] | None = None) -
              "-o", "StrictHostKeyChecking=yes", "--", host, "python3 -"],
             input=HEADNODE_REMOTE_SCRIPT, text=True, encoding="utf-8",
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=True,
+            creationflags=CREATE_NO_WINDOW,
         ).stdout
         raw = json.loads(output)
         snapshot.update(parse_headnode_sample(raw, previous))

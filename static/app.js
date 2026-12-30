@@ -310,8 +310,10 @@ async function updateSystem() {
   try {
     const system = await fetchJson("/api/system");
     const cpu = Math.round(toPercent(system.cpuPercent));
-    const gpu = Number.isFinite(Number(system.gpuPercent)) ? Math.round(toPercent(system.gpuPercent)) : null;
-    const vram = Number.isFinite(Number(system.gpuMemoryPercent))
+    const gpu = system.gpuPercent != null && Number.isFinite(Number(system.gpuPercent))
+      ? Math.round(toPercent(system.gpuPercent))
+      : null;
+    const vram = system.gpuMemoryPercent != null && Number.isFinite(Number(system.gpuMemoryPercent))
       ? Math.round(toPercent(system.gpuMemoryPercent))
       : null;
     const ram = Math.round(toPercent(system.taskManagerPercent ?? system.memoryPercent));
@@ -393,7 +395,7 @@ async function updateSystem() {
     renderAnnunciator();
     setText(
       "vram-detail",
-      system.gpuMemoryUsedMb == null
+      system.gpuMemoryUsedMb == null || system.gpuMemoryTotalMb == null
         ? "-- GB"
         : `${(system.gpuMemoryUsedMb / 1024).toFixed(1)} / ${(system.gpuMemoryTotalMb / 1024).toFixed(1)} GB`
     );
