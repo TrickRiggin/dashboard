@@ -12,6 +12,11 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:
+    ZoneInfo = None  # type: ignore[assignment]
+    ZoneInfoNotFoundError = Exception  # type: ignore[assignment,misc]
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -44,6 +49,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "offlinePollSeconds": 30,
     },
     "headnode": {"host": "", "pollSeconds": 5, "offlinePollSeconds": 30},
+    "tokens": {"enabled": True, "pollSeconds": 1200, "days": 7},
 }
 
 _last_cpu_sample: tuple[float, int, int] | None = None
@@ -1488,6 +1494,259 @@ def get_headnode_snapshot() -> dict[str, Any]:
         return dict(_headnode_snapshot)
 
 
+T3_USAGE_CACHE_RELPATH = Path(".t3") / "userdata" / "usage-summary-cache-v1.json"
+TOKEN_USAGE_REMOTE_SCRIPT = """import pathlib, sys
+p = pathlib.Path.home() / '.t3' / 'userdata' / 'usage-summary-cache-v1.json'
+if not p.is_file():
+    sys.exit(3)
+sys.stdout.write(p.read_text(encoding='utf-8'))
+"""
+TOKEN_USAGE_FIELDS = (
+    "uncachedInputTokens",
+    "cachedInputTokens",
+    "cacheCreationTokens",
+    "outputTokens",
+)
+
+_token_usage_lock = threading.Lock()
+_token_usage_snapshot: dict[str, Any] = {
+    "ok": False,
+    "available": False,
+    "days": 7,
+    "totalTokens": None,
+}
+
+
+def _today_for_timezone(tz_name: str | None = None):
+    if tz_name and ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo(tz_name)).date()
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            pass
+    return datetime.now().astimezone().date()
+
+
+def parse_t3_usage_summary(
+    payload: Any,
+    days: int = 7,
+    today: Any | None = None,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+        raise ValueError("Invalid T3 usage summary payload")
+    window_days = max(1, int(days))
+    end_date = today if today is not None else _today_for_timezone()
+    start_day = (end_date - timedelta(days=window_days - 1)).isoformat()
+    end_day = end_date.isoformat()
+
+    dedup: dict[tuple[str, str, str, str], int] = {}
+    for entry in payload["entries"]:
+        if not isinstance(entry, dict):
+            continue
+        summary = entry.get("summary")
+        if not isinstance(summary, dict):
+            continue
+        buckets = summary.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            day = bucket.get("day")
+            if (
+                not isinstance(day, str)
+                or len(day) != 10
+                or day[4] != "-"
+                or day[7] != "-"
+                or not (start_day <= day <= end_day)
+            ):
+                continue
+            totals = bucket.get("totals")
+            if not isinstance(totals, dict):
+                continue
+            bucket_total = 0
+            for field in TOKEN_USAGE_FIELDS:
+                raw_val = totals.get(field)
+                if raw_val is None or isinstance(raw_val, bool):
+                    continue
+                try:
+                    val = int(raw_val)
+                except (ValueError, TypeError):
+                    continue
+                if val > 0:
+                    bucket_total += val
+            key = (
+                day,
+                str(bucket.get("provider") or ""),
+                str(bucket.get("model") or ""),
+                str(bucket.get("sourcePath") or ""),
+            )
+            if bucket_total > dedup.get(key, -1):
+                dedup[key] = bucket_total
+
+    return {
+        "totalTokens": sum(dedup.values()),
+        "days": window_days,
+        "windowStart": start_day,
+        "windowEnd": end_day,
+        "bucketCount": len(dedup),
+    }
+
+
+def _read_local_t3_usage_summary(
+    days: int,
+    today: Any,
+    cache_path: Path | None = None,
+) -> tuple[str, int | None]:
+    path = cache_path if cache_path is not None else (Path.home() / T3_USAGE_CACHE_RELPATH)
+    if not path.is_file():
+        return "missing", None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        parsed = parse_t3_usage_summary(payload, days=days, today=today)
+        return "ok", int(parsed["totalTokens"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "error", None
+
+
+def _read_remote_t3_usage_summary(
+    host: str,
+    days: int,
+    today: Any,
+) -> tuple[str, int | None]:
+    try:
+        completed = subprocess.run(
+            [
+                "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes", "--", host, "python3 -",
+            ],
+            input=TOKEN_USAGE_REMOTE_SCRIPT,
+            text=True,
+            encoding="utf-8",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "error", None
+
+    if completed.returncode == 3:
+        return "missing", None
+    if completed.returncode != 0:
+        return "error", None
+
+    try:
+        payload = json.loads(completed.stdout)
+        parsed = parse_t3_usage_summary(payload, days=days, today=today)
+        return "ok", int(parsed["totalTokens"])
+    except (ValueError, KeyError, TypeError):
+        return "error", None
+
+
+def fetch_token_usage_snapshot(
+    config: dict[str, Any],
+    previous_remote: int | None = None,
+    today: Any | None = None,
+    local_cache_path: Path | None = None,
+) -> tuple[dict[str, Any], int | None, bool]:
+    token_cfg = config.get("tokens") or {}
+    days = max(1, int(token_cfg.get("days", 7)))
+    tz_name = str((config.get("location") or {}).get("timezone") or "").strip() or None
+    end_date = today if today is not None else _today_for_timezone(tz_name)
+    start_day = (end_date - timedelta(days=days - 1)).isoformat()
+    end_day = end_date.isoformat()
+
+    sources: dict[str, int] = {}
+    had_error = False
+
+    local_status, local_tokens = _read_local_t3_usage_summary(days, end_date, cache_path=local_cache_path)
+    if local_status == "ok" and local_tokens is not None:
+        sources["local"] = local_tokens
+    elif local_status == "error":
+        had_error = True
+
+    headnode_host = str((config.get("headnode") or {}).get("host") or "").strip()
+    next_previous_remote = previous_remote
+    if headnode_host:
+        remote_status, remote_tokens = _read_remote_t3_usage_summary(headnode_host, days, end_date)
+        if remote_status == "ok" and remote_tokens is not None:
+            sources["headnode"] = remote_tokens
+            next_previous_remote = remote_tokens
+        elif remote_status == "missing":
+            next_previous_remote = None
+        else:
+            had_error = True
+            if previous_remote is not None:
+                sources["headnode"] = previous_remote
+    else:
+        next_previous_remote = None
+
+    available = bool(sources)
+    snapshot: dict[str, Any] = {
+        "ok": available or not had_error,
+        "available": available,
+        "days": days,
+        "totalTokens": sum(sources.values()) if available else None,
+        "sources": sources,
+        "windowStart": start_day,
+        "windowEnd": end_day,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    if had_error:
+        snapshot["partial"] = available
+    return snapshot, next_previous_remote, had_error
+
+
+def token_usage_poll_loop(config: dict[str, Any], interval: int) -> None:
+    global _token_usage_snapshot
+    previous_remote: int | None = None
+    retry_interval = min(interval, 120)
+    while True:
+        snapshot, previous_remote, had_error = fetch_token_usage_snapshot(
+            config,
+            previous_remote=previous_remote,
+        )
+        with _token_usage_lock:
+            _token_usage_snapshot = snapshot
+        time.sleep(retry_interval if had_error else interval)
+
+
+def start_token_usage_poller(config: dict[str, Any]) -> None:
+    global _token_usage_snapshot
+    settings = config.get("tokens") or {}
+    enabled = bool(settings.get("enabled", True))
+    days = max(1, int(settings.get("days", 7)))
+    if not enabled:
+        with _token_usage_lock:
+            _token_usage_snapshot = {
+                "ok": True,
+                "available": False,
+                "enabled": False,
+                "days": days,
+                "totalTokens": None,
+            }
+        return
+    interval = max(60, int(settings.get("pollSeconds", 1200)))
+    with _token_usage_lock:
+        _token_usage_snapshot = {
+            "ok": False,
+            "available": False,
+            "days": days,
+            "totalTokens": None,
+            "error": "Starting up",
+        }
+    threading.Thread(
+        target=token_usage_poll_loop,
+        args=(config, interval),
+        daemon=True,
+    ).start()
+
+
+def get_token_usage_snapshot() -> dict[str, Any]:
+    with _token_usage_lock:
+        return dict(_token_usage_snapshot)
+
+
 def get_system_snapshot() -> dict[str, Any]:
     return {
         "cpuPercent": get_cpu_percent(),
@@ -1498,7 +1757,6 @@ def get_system_snapshot() -> dict[str, Any]:
         "ambientTempC": get_lhm_ambient_temperature_c(),
         **get_gpu_snapshot(),
         **get_memory_snapshot(),
-        **get_node_snapshot(),
         **get_network_snapshot(),
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
@@ -2081,6 +2339,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/headnode":
             self.send_json(get_headnode_snapshot())
             return
+        if path == "/api/tokens":
+            self.send_json(get_token_usage_snapshot())
+            return
         self.serve_static(path)
 
     def do_POST(self) -> None:
@@ -2165,6 +2426,7 @@ def main() -> None:
     server.config = config  # type: ignore[attr-defined]
     start_spark_pollers(config)
     start_headnode_poller(config)
+    start_token_usage_poller(config)
     start_antec_display()
     print(f"XENEON dashboard running at http://{host}:{port}/")
     server.serve_forever()

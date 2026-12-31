@@ -31,5 +31,10 @@
     "host": "",
     "pollSeconds": 5,
     "offlinePollSeconds": 30
+  },
+  "tokens": {
+    "enabled": true,
+    "pollSeconds": 1200,
+    "days": 7
   }
 }

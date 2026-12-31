@@ -575,7 +575,10 @@ body {
 
 .cc-tl { top: 0.6875rem; left: 0.9375rem; }
 .cc-tr { top: 0.6875rem; right: 0.9375rem; text-align: right; }
+.cc-bl { bottom: 0.625rem; left: 0.9375rem; text-align: left; }
 .cc-br { bottom: 0.625rem; right: 0.9375rem; text-align: right; }
+
+.cc-bl[hidden] { display: none; }
 
 .clock-temp-row {
   font-size: 1.0625rem;
@@ -620,6 +623,20 @@ body {
   font-weight: 500;
   color: var(--ink);
   margin-top: 0.0625rem;
+}
+
+.tokens-num {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--glow);
+  line-height: 1.1;
+}
+
+.tokens-lbl {
+  font-size: 0.5625rem;
+  letter-spacing: 0.06em;
+  color: var(--ink-3);
+  text-transform: uppercase;
 }
 
 .commits-num {

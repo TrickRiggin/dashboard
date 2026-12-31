@@ -917,6 +917,41 @@ async function updateDevCorner() {
   }
 }
 
+function formatCompactTokens(total) {
+  const n = Number(total);
+  if (!Number.isFinite(n) || n < 0) return "--";
+  if (n >= 1e9) {
+    const v = n / 1e9;
+    return `${v >= 100 ? Math.round(v) : v >= 10 ? v.toFixed(1) : v.toFixed(2)}B`;
+  }
+  if (n >= 1e6) {
+    const v = n / 1e6;
+    return `${v >= 100 ? Math.round(v) : v >= 10 ? v.toFixed(1) : v.toFixed(2)}M`;
+  }
+  if (n >= 1e3) {
+    const v = n / 1e3;
+    return `${v >= 100 ? Math.round(v) : v.toFixed(1)}K`;
+  }
+  return String(Math.round(n));
+}
+
+async function updateTokenUsage() {
+  const kpi = $("tokens-kpi");
+  if (!kpi) return;
+  try {
+    const data = await fetchJson("/api/tokens");
+    if (!data.available || data.totalTokens == null) {
+      kpi.hidden = true;
+      return;
+    }
+    kpi.hidden = false;
+    setText("tokens-7d-count", formatCompactTokens(data.totalTokens));
+    setText("tokens-7d-label", `Tokens · ${data.days || 7}d`);
+  } catch {
+    // Keep last rendered reading on transient error.
+  }
+}
+
 async function init() {
   try {
     state.config = await fetchJson("/api/config");
@@ -931,6 +966,7 @@ async function init() {
   updateDevCorner();
   updateSpark();
   updateHeadnode();
+  updateTokenUsage();
 
   setInterval(updateClock, 1000);
   setInterval(updateSystem, 1500);
@@ -938,6 +974,7 @@ async function init() {
   setInterval(updateWeather, 10 * 60 * 1000);
   setInterval(updateDevCorner, 30 * 1000);
   setInterval(updateHeadnode, 5000);
+  setInterval(updateTokenUsage, 5 * 60 * 1000);
 }
 
 init();
