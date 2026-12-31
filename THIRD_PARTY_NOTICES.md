@@ -1,13 +1,11 @@
 # Third-party notices
 
-This repository bundles the following fonts:
+This repository bundles the following font family:
 
-- IBM Plex Mono, Copyright © 2017 IBM Corp., with Reserved Font Name "Plex".
-- Share Tech Mono, Copyright © 2012 Carrois Type Design and Ralph du Carrois, with Reserved Font Name "Share".
+- OpenMono (`Light`, `Regular`, `Medium`, `SemiBold`), Copyright © 2015-2026 Renzhi Li, Copyright © 2025 Ahmed Hatem, Copyright © 2026 Anomaly.
 
-Both font families are distributed under the SIL Open Font License, Version 1.1. The applicable copyright notices and license text are included in [`static/fonts/OFL.txt`](static/fonts/OFL.txt).
+OpenMono is distributed under the SIL Open Font License, Version 1.1. The applicable copyright notices and license text are included in [`static/fonts/OFL.txt`](static/fonts/OFL.txt).
 
-Upstream sources:
+Upstream source:
 
-- [IBM Plex](https://github.com/IBM/plex)
-- [Share Tech Mono in Google Fonts](https://github.com/google/fonts/tree/main/ofl/sharetechmono)
+- [OpenMono](https://github.com/anomalyco/openmono)

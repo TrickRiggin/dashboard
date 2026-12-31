@@ -5,6 +5,9 @@ const state = {
   },
   nodeKillTimer: null,
   nodeKillStartedAt: 0,
+  sentryResolveTimer: null,
+  sentryResolveStartedAt: 0,
+  sentryFeedbackUntil: 0,
   alerts: new Map(),
   annSignature: "",
   quietHours: false,
@@ -34,8 +37,8 @@ function setTemp(selector, tempC) {
   if (bar) bar.style.setProperty("--temp", toPercent(tempC).toString());
 }
 
-// Sparklines: each usage bar keeps a rolling history and draws it as a faint
-// strip-chart trace over the track (newest sample pinned to the right edge).
+// Sparklines: each usage bar keeps a rolling history and draws a faint smooth
+// trend trace across the track (newest sample pinned to the right edge).
 const sparkHistory = new Map();
 const SPARK_SAMPLES = 80;
 
@@ -77,16 +80,13 @@ function drawSparkline(canvas, history) {
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
-  ctx.strokeStyle = "#e9eef3";
-  ctx.lineWidth = dpr;
+  ctx.strokeStyle = "#f8fafc";
+  ctx.lineWidth = Math.max(1, dpr * 0.9);
   ctx.stroke();
 }
 
 // Annunciator: every monitored signal owns a fixed cell in the panel. Cells
-// stay dark while healthy and backlight amber (attention) or red (fault).
-// Each poller writes its signals into state.alerts, then re-renders; the
-// signature check skips DOM rebuilds (and animation restarts) when nothing
-// actually changed.
+// stay quiet while healthy and glow amber (attention) or red (fault).
 function renderAnnunciator() {
   const grid = $("annunciator-grid");
   if (!grid) return;
@@ -117,13 +117,13 @@ function renderAnnunciator() {
   const status = $("annunciator-status");
   if (status) {
     if (state.quietHours) {
-      status.textContent = `QUIET HOURS ${state.quietHoursRange}`.trim();
+      status.textContent = `Quiet ${state.quietHoursRange}`.trim();
       status.className = "annunciator-status quiet";
     } else if (active === 0) {
-      status.textContent = "ALL SYSTEMS NOMINAL";
+      status.textContent = "All Clear";
       status.className = "annunciator-status nominal";
     } else {
-      status.textContent = `${active} ACTIVE ALARM${active === 1 ? "" : "S"}`;
+      status.textContent = `${active} Alarm${active === 1 ? "" : "s"}`;
       status.className = "annunciator-status alert";
     }
   }
@@ -146,7 +146,7 @@ function deployCell(name, entries) {
   return { label: name, level, detail, order: 10 };
 }
 
-// Power heat: the bar's label text warms white → amber → red with a growing
+// Power heat: the bar's label text warms white -> amber -> red with a soft
 // glow as package draw approaches the silicon's power limit.
 function setPowerHeat(selector, watts, limitW) {
   const label = document.querySelector(selector);
@@ -156,23 +156,23 @@ function setPowerHeat(selector, watts, limitW) {
   const ratio = Number.isFinite(draw) && Number.isFinite(limit) && limit > 0
     ? Math.max(0, Math.min(1, draw / limit))
     : 0;
-  if (ratio < 0.25) {
+  if (ratio < 0.45) {
     label.style.color = "";
     label.style.textShadow = "";
     return;
   }
-  const t = (ratio - 0.25) / 0.75;
-  const WHITE = [232, 238, 243];
-  const AMBER = [255, 176, 31];
-  const RED = [255, 69, 69];
+  const t = (ratio - 0.45) / 0.55;
+  const WHITE = [248, 250, 252];
+  const AMBER = [251, 191, 36];
+  const RED = [244, 63, 94];
   const mix = (c1, c2, f) =>
     `rgb(${c1.map((v, i) => Math.round(v + (c2[i] - v) * f)).join(", ")})`;
   const color = t < 0.55 ? mix(WHITE, AMBER, t / 0.55) : mix(AMBER, RED, (t - 0.55) / 0.45);
-  const glowPx = Math.round(t * 14);
+  const glowPx = Math.round(t * 12);
   label.style.color = color;
   label.style.textShadow =
     glowPx > 2
-      ? `0 0 ${glowPx}px ${color}, 0 0 ${glowPx * 2}px rgba(255, 96, 40, ${(0.5 * t).toFixed(2)})`
+      ? `0 0 ${glowPx}px ${color}, 0 0 ${glowPx * 2}px rgba(244, 63, 94, ${(0.45 * t).toFixed(2)})`
       : "";
 }
 
@@ -233,19 +233,15 @@ function nextWorkStart(now, workday) {
 
 function updateClock() {
   const now = new Date();
-  const hourMinute = formatTimePart(now, { hour: "2-digit", minute: "2-digit", hour12: true });
+  const hourMinute = formatTimePart(now, { hour: "numeric", minute: "2-digit", hour12: true });
   const [time, period] = hourMinute.split(" ");
 
   setText("clock-main", time);
   setText("clock-seconds", formatTimePart(now, { second: "2-digit" }).padStart(2, "0"));
   setText("clock-period", period || "");
 
-  setText("clock-weekday", formatTimePart(now, { weekday: "short" }));
+  setText("clock-weekday", formatTimePart(now, { weekday: "long" }));
   setText("clock-date", formatTimePart(now, { month: "short", day: "numeric" }));
-
-  // UTC update
-  const utcFormatted = now.toLocaleString("en-US", { timeZone: "UTC", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) + " UTC";
-  setText("clock-utc", utcFormatted);
 
   updateCountdown(now);
 }
@@ -257,25 +253,13 @@ function updateCountdown(now) {
   const end = dateAtClockTime(now, workday.end);
   const isWorkday = workday.weekdays.includes(today);
   const isDuringWorkday = isWorkday && now >= start && now <= end;
-  const remaining = isDuringWorkday ? ((end - now) / (end - start)) * 100 : now > end ? 0 : 100;
   const countTime = $("count-time");
 
-  document.querySelectorAll("#week-strip span").forEach((span, index) => {
-    span.classList.toggle("active", index + 1 === today);
-  });
-
-  const progress = $("work-progress");
-  if (progress) {
-    progress.style.width = `${Math.max(0, Math.min(100, remaining))}%`;
-  }
-
   if (isDuringWorkday) {
-    setText("count-label", "End of day");
     setText("count-time", formatDuration(end - now));
     if (countTime) countTime.classList.remove("done");
   } else {
     const nextStart = nextWorkStart(now, workday);
-    setText("count-label", "Next work block");
     setText("count-time", formatDuration(nextStart - now, true));
     if (countTime) countTime.classList.add("done");
   }
@@ -288,10 +272,18 @@ async function updateWeather() {
     const aqiEl = $("clock-aqi");
     if (aqiEl) {
       const aqi = weather.usAqi;
-      aqiEl.textContent = aqi == null ? "AQI --" : `AQI ${aqi}`;
-      const band =
-        aqi == null ? "" : aqi <= 50 ? "good" : aqi <= 100 ? "moderate" : aqi <= 150 ? "usg" : "unhealthy";
-      aqiEl.className = `clock-aqi ${band}`.trim();
+      if (aqi == null) {
+        aqiEl.textContent = "AQI --";
+        aqiEl.className = "clock-aqi";
+      } else {
+        const [band, label] =
+          aqi <= 50 ? ["good", "Good"]
+            : aqi <= 100 ? ["moderate", "Moderate"]
+              : aqi <= 150 ? ["usg", "Sensitive"]
+                : ["unhealthy", "Unhealthy"];
+        aqiEl.textContent = `AQI ${aqi} · ${label}`;
+        aqiEl.className = `clock-aqi ${band}`;
+      }
     }
   } catch {
     setText("clock-temp", "--");
@@ -318,26 +310,27 @@ async function updateSystem() {
       : null;
     const ram = Math.round(toPercent(system.taskManagerPercent ?? system.memoryPercent));
 
-    setGauge(".sys-bar.cpu", cpu);
-    setGauge(".sys-bar.gpu", gpu ?? 0);
-    setGauge(".sys-bar.vram", vram ?? 0);
-    setGauge(".sys-bar.ram", ram);
+    setGauge(".system-tile .sys-bar.cpu", cpu);
+    setGauge(".system-tile .sys-bar.gpu", gpu ?? 0);
+    setGauge(".system-tile .sys-bar.vram", vram ?? 0);
+    setGauge(".system-tile .sys-bar.ram", ram);
 
-    pushSpark(".sys-bar.cpu", cpu);
-    pushSpark(".sys-bar.gpu", gpu ?? 0);
-    pushSpark(".sys-bar.vram", vram ?? 0);
-    pushSpark(".sys-bar.ram", ram);
+    pushSpark(".system-tile .sys-bar.cpu", cpu);
+    pushSpark(".system-tile .sys-bar.gpu", gpu ?? 0);
+    pushSpark(".system-tile .sys-bar.vram", vram ?? 0);
+    pushSpark(".system-tile .sys-bar.ram", ram);
 
-    setTemp(".sys-bar.cpu", system.cpuTempC);
-    setTemp(".sys-bar.gpu", system.gpuTempC);
+    setTemp(".system-tile .sys-bar.cpu", system.cpuTempC);
+    setTemp(".system-tile .sys-bar.gpu", system.gpuTempC);
 
-    setPowerHeat(".sys-bar.cpu .sys-bar-label", system.cpuPowerW, system.cpuPowerLimitW);
-    setPowerHeat(".sys-bar.gpu .sys-bar-label", system.gpuPowerW, system.gpuPowerLimitW);
+    setPowerHeat(".system-tile .sys-bar.cpu .sys-bar-label", system.cpuPowerW, system.cpuPowerLimitW);
+    setPowerHeat(".system-tile .sys-bar.gpu .sys-bar-label", system.gpuPowerW, system.gpuPowerLimitW);
 
     setText("cpu-value", cpu);
     setText("gpu-value", gpu ?? "--");
     setText("vram-value", vram ?? "--");
     setText("ram-value", ram);
+
     const netDetail = $("net-detail");
     if (netDetail) {
       const netText =
@@ -346,22 +339,22 @@ async function updateSystem() {
           : `↓${formatMbps(system.netDownMbps)} ↑${formatMbps(system.netUpMbps)} Mbps`;
       netDetail.innerHTML = `<span class="sys-readout-key">NET</span> ${netText}`;
     }
+
     const nvmeDetail = $("nvme-detail");
     if (nvmeDetail) {
-      const nvme = system.nvmeTempC == null ? "--" : Math.round(system.nvmeTempC);
-      nvmeDetail.innerHTML = `<span class="sys-readout-key">NVME</span> ${nvme} °C`;
+      const nvme = system.nvmeTempC == null ? null : Math.round(system.nvmeTempC);
+      nvmeDetail.innerHTML = `<span class="sys-readout-key">NVME</span> ${nvme == null ? "--" : nvme} °C`;
+      nvmeDetail.classList.toggle("crit", nvme != null && nvme >= 80);
+      nvmeDetail.classList.toggle("warn", nvme != null && nvme >= 70 && nvme < 80);
     }
+
     setText("cpu-detail", system.cpuTempC == null ? "-- °C" : `${Math.round(system.cpuTempC)} °C`);
-    // Indoor temp rides the system poll: the board's "CPU Socket" thermistor
-    // actually reads case-ambient air, i.e. the room.
     setText(
       "clock-temp-indoor",
       system.ambientTempC == null ? "--" : Math.round((system.ambientTempC * 9) / 5 + 32)
     );
-    // Blackwell (RTX 5090) dropped the hot spot sensor. The core throttles at
-    // 90 °C (nvidia-smi reports it as T.Limit headroom reaching 0°) and the
-    // GDDR7 memory junction tolerates roughly 100 °C, so each sensor gets its
-    // own thresholds instead of the old shared GA102 hot-spot ones.
+
+    // Blackwell (RTX 5090) core throttles at 90 C and GDDR7 junction at ~100 C.
     const gpuCoreC = system.gpuTempC ?? 0;
     const gpuMemC = system.gpuMemJunctionC ?? 0;
     const gpuCrit = gpuCoreC >= 88 || gpuMemC >= 100;
@@ -369,12 +362,10 @@ async function updateSystem() {
     const worstGpuC = Math.max(gpuCoreC, gpuMemC);
     const gpuDetail = $("gpu-detail");
     if (gpuDetail) {
-      // Fixed core / mem junction layout so the line never changes shape,
-      // only digits.
       const fmt = (v) => (v == null ? "--" : Math.round(v));
       const hasAny = system.gpuTempC != null || system.gpuMemJunctionC != null;
       gpuDetail.textContent = hasAny
-        ? `${fmt(system.gpuTempC)} / ${fmt(system.gpuMemJunctionC)}`
+        ? `${fmt(system.gpuTempC)} / ${fmt(system.gpuMemJunctionC)} °C`
         : "No GPU feed";
       gpuDetail.classList.toggle("crit", gpuCrit);
       gpuDetail.classList.toggle("warn", gpuWarn && !gpuCrit);
@@ -393,6 +384,7 @@ async function updateSystem() {
       order: 31,
     });
     renderAnnunciator();
+
     setText(
       "vram-detail",
       system.gpuMemoryUsedMb == null || system.gpuMemoryTotalMb == null
@@ -400,11 +392,12 @@ async function updateSystem() {
         : `${(system.gpuMemoryUsedMb / 1024).toFixed(1)} / ${(system.gpuMemoryTotalMb / 1024).toFixed(1)} GB`
     );
     setText("ram-detail", `${system.usedGb ?? "--"} GB`);
+
     const totalNodeCount = system.nodeProcesses ?? 0;
     const totalNodeMemory = system.nodeMemoryGb ?? 0;
     const killableNodeCount = system.killableNodeProcesses ?? totalNodeCount;
-    const devText = killableNodeCount !== totalNodeCount ? ` | Dev ${killableNodeCount}` : "";
-    setText("node-detail", `Node: ${totalNodeCount} procs / ${totalNodeMemory} GB${devText}`);
+    const devText = killableNodeCount !== totalNodeCount ? ` · Dev ${killableNodeCount}` : "";
+    setText("node-detail", `Node: ${totalNodeCount} procs · ${totalNodeMemory} GB${devText}`);
     const devButton = $("kill-dev-button");
     if (devButton && !devButton.classList.contains("busy")) {
       devButton.disabled = killableNodeCount === 0;
@@ -414,226 +407,279 @@ async function updateSystem() {
   }
 }
 
-// DGX Sparks: the tile builds one section per host from the /api/spark
-// payload, so adding another Spark is a config.json edit, not an HTML one.
-// Selector strings stay per-host because pushSpark keys its history on them.
-const sparkSel = (host, bar) => `.spark-host[data-host="${CSS.escape(host)}"] .sys-bar.${bar}`;
-
-// The GB10's ACPI critical trip (hard shutdown) is 104 °C and the GPU reports
-// no slowdown limit of its own, so alarm with ~10° of headroom: amber is
-// "look at this", red is "it's about to throttle or trip".
+// ==================== DGX SPARK RING ====================
+// Progressive disclosure: nodes stay quiet when idle and glow + reveal
+// dominant load, bar, thermals, and power when active, hot, or faulted.
 const SPARK_TEMP_AMBER = 85;
 const SPARK_TEMP_RED = 95;
-
-// nvidia-smi on the GB10 reports the GPU rail only (no limit, no module or
-// system power — those sensors don't exist on this SoC). Under real load the
-// rail tops out right around 100 W, so that's the bar's full-scale mark.
-// For reference: the whole GB10 SoC is a 140 W TDP part, and 240 W is the
-// wall-power spec for the entire box — neither is measurable from the OS.
-const SPARK_GPU_POWER_MAX_W = 100;
+const SPARK_ACTIVE_GPU = 35;
+const SPARK_ACTIVE_CPU = 65;
+const SPARK_ACTIVE_PWR_W = 40;
 
 function sparkLabel(host) {
   return host.charAt(0).toUpperCase() + host.slice(1);
 }
 
-function sparkHostSection(host) {
+function sparkHostCard(host) {
   const container = $("spark-hosts");
   if (!container) return null;
-  let section = container.querySelector(`.spark-host[data-host="${CSS.escape(host)}"]`);
-  if (section) return section;
+  let card = container.querySelector(`.spark-host[data-host="${CSS.escape(host)}"]`);
+  if (card) return card;
 
-  section = document.createElement("section");
-  section.className = "spark-host";
-  section.dataset.host = host;
-  section.innerHTML = `
+  card = document.createElement("article");
+  card.className = "spark-host";
+  card.dataset.host = host;
+  card.innerHTML = `
     <div class="spark-host-header">
       <span class="spark-host-name"></span>
-      <span class="spark-host-status">--</span>
+      <span class="spark-dot" aria-hidden="true"></span>
     </div>
-    <div class="sys-bars">
-      <article class="sys-bar spark-cpu" style="--value: 0; --temp: 0">
-        <div class="sys-bar-label">CPU</div>
-        <div class="sys-bar-tracks">
-          <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-          <div class="sys-bar-temp-track"></div>
-        </div>
-        <div class="sys-bar-value"><span class="spark-cpu-value">--</span><small>%</small></div>
-        <div class="sys-bar-detail spark-cpu-detail">-- °C</div>
-      </article>
-      <article class="sys-bar spark-gpu" style="--value: 0; --temp: 0">
-        <div class="sys-bar-label">GPU</div>
-        <div class="sys-bar-tracks">
-          <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-          <div class="sys-bar-temp-track"></div>
-        </div>
-        <div class="sys-bar-value"><span class="spark-gpu-value">--</span><small>%</small></div>
-        <div class="sys-bar-detail spark-gpu-detail">-- °C</div>
-      </article>
-      <article class="sys-bar spark-mem" style="--value: 0">
-        <div class="sys-bar-label">VRAM</div>
-        <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-        <div class="sys-bar-value"><span class="spark-mem-value">--</span><small>%</small></div>
-        <div class="sys-bar-detail spark-mem-detail">-- GB</div>
-      </article>
-      <article class="sys-bar spark-pwr" style="--value: 0">
-        <div class="sys-bar-label">PWR</div>
-        <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-        <div class="sys-bar-value"><span class="spark-pwr-value">--</span><small>W</small></div>
-        <div class="sys-bar-detail spark-pwr-detail">/ ${SPARK_GPU_POWER_MAX_W} W</div>
-      </article>
+    <div class="spark-calm-body">
+      <span class="spark-calm-temp">-- °C</span>
+      <span class="spark-calm-vram">-- VRAM</span>
+    </div>
+    <div class="spark-active-body">
+      <div class="spark-big"><span class="spark-big-val">--</span><small class="spark-big-unit">% GPU</small></div>
+      <div class="spark-mini-bar"><div class="spark-mini-fill"></div></div>
+      <div class="spark-active-meta">
+        <span class="spark-meta-left">-- °C</span>
+        <span class="spark-meta-right">-- W</span>
+      </div>
     </div>`;
-  section.querySelector(".spark-host-name").textContent = host.toUpperCase();
-  container.appendChild(section);
-  return section;
+  card.querySelector(".spark-host-name").textContent = sparkLabel(host);
+  container.appendChild(card);
+  return card;
 }
 
-function setSparkText(section, selector, value) {
-  const el = section.querySelector(selector);
+function setSparkText(card, selector, value) {
+  const el = card.querySelector(selector);
   if (el) el.textContent = value;
 }
 
-function setSparkHostOffline(section, host) {
-  section.classList.add("offline");
-  const status = section.querySelector(".spark-host-status");
-  if (status) {
-    status.textContent = "OFFLINE";
-    status.classList.remove("busy");
-  }
+function setSparkHostOffline(card, host) {
+  card.classList.remove("is-pinned", "is-hot", "is-crit");
+  card.classList.add("offline");
+  setSparkText(card, ".spark-calm-temp", "Offline");
+  setSparkText(card, ".spark-calm-vram", "--");
   state.alerts.set(`spark:${host}`, {
     label: sparkLabel(host),
     level: "amber",
     detail: "offline",
     order: 32,
   });
-  setSparkText(section, ".spark-cpu-value", "--");
-  setSparkText(section, ".spark-gpu-value", "--");
-  setSparkText(section, ".spark-mem-value", "--");
-  setSparkText(section, ".spark-pwr-value", "--");
-  setSparkText(section, ".spark-cpu-detail", "-- °C");
-  setSparkText(section, ".spark-gpu-detail", "-- °C");
-  setSparkText(section, ".spark-mem-detail", "-- GB");
-  section.querySelectorAll(".spark-cpu-detail, .spark-gpu-detail").forEach((el) => {
-    el.classList.remove("warn", "crit");
-  });
-  setGauge(sparkSel(host, "spark-cpu"), 0);
-  setTemp(sparkSel(host, "spark-cpu"), 0);
-  setGauge(sparkSel(host, "spark-gpu"), 0);
-  setTemp(sparkSel(host, "spark-gpu"), 0);
-  setGauge(sparkSel(host, "spark-mem"), 0);
-  setGauge(sparkSel(host, "spark-pwr"), 0);
+}
+
+function updateSparkSummary(summary) {
+  const pill = $("spark-summary-pill");
+  const text = $("spark-summary-text");
+  const ring = $("spark-ring");
+  const vramPool = $("spark-vram-pool");
+  const peakTemp = $("spark-peak-temp");
+
+  if (summary.total === 0) {
+    if (pill) pill.className = "pill";
+    if (text) text.textContent = "Unconfigured";
+    if (ring) ring.dataset.ringState = "idle";
+    if (vramPool) vramPool.textContent = "--";
+    if (peakTemp) {
+      peakTemp.textContent = "-- °C";
+      peakTemp.className = "";
+    }
+    return;
+  }
+
+  const wattsText = summary.online > 0 ? ` · ${Math.round(summary.totalWatts)}W` : "";
+  if (summary.critCount > 0) {
+    if (pill) pill.className = "pill crit";
+    if (text) text.textContent = `${summary.critCount} Crit${wattsText}`;
+    if (ring) ring.dataset.ringState = "crit";
+  } else if (summary.hotCount > 0) {
+    if (pill) pill.className = "pill warn";
+    if (text) text.textContent = `${summary.hotCount} Hot${wattsText}`;
+    if (ring) ring.dataset.ringState = "hot";
+  } else if (summary.offlineCount > 0) {
+    if (pill) pill.className = "pill crit";
+    if (text) text.textContent = `${summary.online}/${summary.total} Online`;
+    if (ring) ring.dataset.ringState = "crit";
+  } else if (summary.activeCount > 0) {
+    if (pill) pill.className = "pill glow";
+    if (text) text.textContent = `${summary.activeCount}/${summary.total} Active${wattsText}`;
+    if (ring) ring.dataset.ringState = "active";
+  } else {
+    if (pill) pill.className = "pill ok";
+    if (text) text.textContent = `${summary.online}/${summary.total} Idle${wattsText}`;
+    if (ring) ring.dataset.ringState = "idle";
+  }
+
+  if (vramPool) {
+    vramPool.textContent = summary.totalMemGb > 0
+      ? `${Math.round(summary.usedMemGb)} / ${Math.round(summary.totalMemGb)} GB`
+      : "--";
+  }
+  if (peakTemp) {
+    if (summary.peakTempC == null) {
+      peakTemp.textContent = "-- °C";
+      peakTemp.className = "";
+    } else {
+      const peak = Math.round(summary.peakTempC);
+      peakTemp.textContent = `${peak} °C`;
+      peakTemp.className = peak >= SPARK_TEMP_RED ? "crit" : peak >= SPARK_TEMP_AMBER ? "warn" : "";
+    }
+  }
 }
 
 async function updateSpark() {
   const container = $("spark-hosts");
+  const ring = $("spark-ring");
+  const empty = $("spark-empty");
   if (!container) return;
+
   try {
     const data = await fetchJson("/api/spark");
     state.alerts.delete("spark");
     const hosts = data.hosts || [];
+
+    if (ring) ring.dataset.count = String(hosts.length);
+    if (empty) empty.hidden = hosts.length > 0;
+    setText("spark-title", hosts.length === 4 ? "DGX Spark Ring" : "DGX Sparks");
+
+    const summary = {
+      total: hosts.length,
+      online: 0,
+      offlineCount: 0,
+      activeCount: 0,
+      hotCount: 0,
+      critCount: 0,
+      totalWatts: 0,
+      usedMemGb: 0,
+      totalMemGb: 0,
+      peakTempC: null,
+    };
+
     hosts.forEach((spark) => {
       const host = spark.host || "spark";
-      const section = sparkHostSection(host);
-      if (!section) return;
+      const card = sparkHostCard(host);
+      if (!card) return;
       if (!spark.ok) {
-        setSparkHostOffline(section, host);
+        summary.offlineCount += 1;
+        setSparkHostOffline(card, host);
         return;
       }
 
-      section.classList.remove("offline");
-      const status = section.querySelector(".spark-host-status");
-      if (status) {
-        status.textContent = spark.stale ? "BUSY" : "ONLINE";
-        status.classList.toggle("busy", Boolean(spark.stale));
+      summary.online += 1;
+      card.classList.remove("offline", "is-pinned", "is-hot", "is-crit");
+
+      const cpu = spark.cpuPercent == null ? 0 : Math.round(toPercent(spark.cpuPercent));
+      const gpu = Math.round(toPercent(spark.gpuPercent));
+      const mem = Math.round(toPercent(spark.memPercent));
+      const cpuTempC = spark.cpuTempC ?? null;
+      const gpuTempC = spark.gpuTempC ?? null;
+      const worstTempC = Math.max(cpuTempC ?? 0, gpuTempC ?? 0);
+      const hasTemp = cpuTempC != null || gpuTempC != null;
+      const pwrW = spark.gpuPowerW == null ? null : Number(spark.gpuPowerW);
+
+      if (pwrW != null && Number.isFinite(pwrW)) summary.totalWatts += pwrW;
+      if (spark.memUsedGb != null && spark.memTotalGb != null) {
+        summary.usedMemGb += Number(spark.memUsedGb);
+        summary.totalMemGb += Number(spark.memTotalGb);
       }
-      const cpuTempC = spark.cpuTempC ?? 0;
-      const gpuTempC = spark.gpuTempC ?? 0;
-      const worstTempC = Math.max(cpuTempC, gpuTempC);
-      const tempLevel =
-        worstTempC >= SPARK_TEMP_RED ? "red" : worstTempC >= SPARK_TEMP_AMBER ? "amber" : "off";
+      if (hasTemp && (summary.peakTempC == null || worstTempC > summary.peakTempC)) {
+        summary.peakTempC = worstTempC;
+      }
+
+      const isCrit = hasTemp && worstTempC >= SPARK_TEMP_RED;
+      const isHot = !isCrit && hasTemp && worstTempC >= SPARK_TEMP_AMBER;
+      const isPinned =
+        !isCrit && !isHot && (
+          gpu >= SPARK_ACTIVE_GPU
+          || cpu >= SPARK_ACTIVE_CPU
+          || (pwrW != null && pwrW >= SPARK_ACTIVE_PWR_W)
+          || Boolean(spark.stale)
+        );
+
+      const tempLevel = isCrit ? "red" : isHot ? "amber" : "off";
       state.alerts.set(`spark:${host}`, {
         label: sparkLabel(host),
         level: tempLevel,
         detail:
           tempLevel === "off"
             ? ""
-            : `${cpuTempC >= gpuTempC ? "cpu" : "gpu"} ${Math.round(worstTempC)}°`,
+            : `${(cpuTempC ?? 0) >= (gpuTempC ?? 0) ? "cpu" : "gpu"} ${Math.round(worstTempC)}°`,
         order: 32,
       });
 
-      const cpu = spark.cpuPercent == null ? null : Math.round(toPercent(spark.cpuPercent));
-      const gpu = Math.round(toPercent(spark.gpuPercent));
-      const mem = Math.round(toPercent(spark.memPercent));
-      setGauge(sparkSel(host, "spark-cpu"), cpu ?? 0);
-      setTemp(sparkSel(host, "spark-cpu"), spark.cpuTempC);
-      setGauge(sparkSel(host, "spark-gpu"), gpu);
-      setTemp(sparkSel(host, "spark-gpu"), spark.gpuTempC);
-      setGauge(sparkSel(host, "spark-mem"), mem);
-      const pwrW = spark.gpuPowerW;
-      const pwrPct =
-        pwrW == null ? 0 : Math.round(toPercent((pwrW / SPARK_GPU_POWER_MAX_W) * 100));
-      setGauge(sparkSel(host, "spark-pwr"), pwrPct);
-      pushSpark(sparkSel(host, "spark-cpu"), cpu ?? 0);
-      pushSpark(sparkSel(host, "spark-gpu"), gpu);
-      pushSpark(sparkSel(host, "spark-mem"), mem);
-      pushSpark(sparkSel(host, "spark-pwr"), pwrPct);
-      setSparkText(section, ".spark-cpu-value", cpu ?? "--");
-      setSparkText(section, ".spark-gpu-value", gpu);
-      setSparkText(section, ".spark-mem-value", mem);
-      setSparkText(section, ".spark-pwr-value", pwrW == null ? "--" : Math.round(pwrW));
-      setSparkText(
-        section,
-        ".spark-cpu-detail",
-        spark.cpuTempC == null ? "-- °C" : `${Math.round(spark.cpuTempC)} °C`
-      );
-      setSparkText(
-        section,
-        ".spark-gpu-detail",
-        spark.gpuTempC == null ? "-- °C" : `${Math.round(spark.gpuTempC)} °C`
-      );
-      [
-        [".spark-cpu-detail", cpuTempC],
-        [".spark-gpu-detail", gpuTempC],
-      ].forEach(([selector, tempC]) => {
-        const el = section.querySelector(selector);
-        if (!el) return;
-        el.classList.toggle("crit", tempC >= SPARK_TEMP_RED);
-        el.classList.toggle("warn", tempC >= SPARK_TEMP_AMBER && tempC < SPARK_TEMP_RED);
-      });
-      setSparkText(
-        section,
-        ".spark-mem-detail",
-        `${spark.memUsedGb ?? "--"} / ${spark.memTotalGb ?? "--"} GB`
-      );
+      // Calm state text (always kept fresh so transitions stay seamless)
+      const displayTemp = gpuTempC ?? cpuTempC;
+      setSparkText(card, ".spark-calm-temp", displayTemp == null ? "-- °C" : `${Math.round(displayTemp)} °C`);
+      setSparkText(card, ".spark-calm-vram", spark.memPercent == null ? "-- VRAM" : `${mem}% VRAM`);
+
+      const fill = card.querySelector(".spark-mini-fill");
+      const wattsStr = pwrW == null ? "-- W" : `${Math.round(pwrW)} W`;
+
+      if (isCrit || isHot) {
+        if (isCrit) {
+          summary.critCount += 1;
+          card.classList.add("is-crit");
+        } else {
+          summary.hotCount += 1;
+          card.classList.add("is-hot");
+        }
+        setSparkText(card, ".spark-big-val", String(Math.round(worstTempC)));
+        setSparkText(card, ".spark-big-unit", isCrit ? "°C CRIT" : "°C HOT");
+        if (fill) fill.style.width = `${toPercent(worstTempC)}%`;
+        setSparkText(card, ".spark-meta-left", `${gpu}% GPU`);
+        setSparkText(card, ".spark-meta-right", wattsStr);
+      } else if (isPinned) {
+        summary.activeCount += 1;
+        card.classList.add("is-pinned");
+        const cpuDominant = gpu < SPARK_ACTIVE_GPU && cpu >= SPARK_ACTIVE_CPU;
+        const mainVal = cpuDominant ? cpu : gpu;
+        setSparkText(card, ".spark-big-val", spark.stale && mainVal === 0 ? "BUSY" : String(mainVal));
+        setSparkText(card, ".spark-big-unit", spark.stale && mainVal === 0 ? "" : cpuDominant ? "% CPU" : "% GPU");
+        if (fill) fill.style.width = `${toPercent(spark.stale && mainVal === 0 ? 100 : mainVal)}%`;
+        setSparkText(card, ".spark-meta-left", displayTemp == null ? "-- °C" : `${Math.round(displayTemp)} °C`);
+        setSparkText(card, ".spark-meta-right", wattsStr);
+      }
     });
-    // Prune hosts that left the payload (config change + server restart on a
-    // long-lived window) so retired Sparks don't linger as frozen sections or
-    // stuck annunciator alarms — mirrors the deploy:* pruning in the dev feed.
+
+    // Prune retired hosts
     const liveHosts = new Set(hosts.map((spark) => spark.host || "spark"));
     [...state.alerts.keys()]
       .filter((key) => key.startsWith("spark:") && !liveHosts.has(key.slice("spark:".length)))
       .forEach((key) => state.alerts.delete(key));
-    container.querySelectorAll(".spark-host").forEach((section) => {
-      if (!liveHosts.has(section.dataset.host)) section.remove();
+    container.querySelectorAll(".spark-host").forEach((card) => {
+      if (!liveHosts.has(card.dataset.host)) card.remove();
     });
+
+    updateSparkSummary(summary);
     renderAnnunciator();
   } catch {
-    // Server feed dead: flag every section already built, or a generic cell
-    // when the very first fetch fails and the tile is still empty.
-    const sections = container.querySelectorAll(".spark-host");
-    if (sections.length) {
-      sections.forEach((section) => setSparkHostOffline(section, section.dataset.host));
+    const cards = container.querySelectorAll(".spark-host");
+    if (cards.length) {
+      cards.forEach((card) => setSparkHostOffline(card, card.dataset.host));
+      updateSparkSummary({
+        total: cards.length, online: 0, offlineCount: cards.length,
+        activeCount: 0, hotCount: 0, critCount: 0, totalWatts: 0, usedMemGb: 0, totalMemGb: 0, peakTempC: null,
+      });
     } else {
       state.alerts.set("spark", { label: "DGX Spark", level: "amber", detail: "no feed", order: 32 });
+      updateSparkSummary({
+        total: 0, online: 0, offlineCount: 0, activeCount: 0, hotCount: 0, critCount: 0,
+        totalWatts: 0, usedMemGb: 0, totalMemGb: 0, peakTempC: null,
+      });
     }
     renderAnnunciator();
   }
 }
 
+// ==================== HEAD NODE ====================
 function clearHeadnode(status, detail) {
   $("headnode-section").classList.add("offline");
+  const pill = $("headnode-pill");
+  if (pill) pill.className = status === "NOT CONFIGURED" ? "pill" : "pill warn";
   setText("headnode-status", status);
-  setText("headnode-hardware", "Homelab head node");
-  setText("headnode-uptime", "UP --");
+  setText("headnode-hardware", "");
+  setText("headnode-uptime", "--");
   setText("headnode-net", "↓-- ↑-- Mbps");
   setText("headnode-updated", detail);
   for (const metric of ["cpu", "ram", "disk"]) {
@@ -662,26 +708,33 @@ async function updateHeadnode() {
       state.alerts.set("headnode", { label, level: "amber", detail: starting ? "connecting" : "offline", order: 33 });
     } else {
       $("headnode-section").classList.remove("offline");
+      const pill = $("headnode-pill");
+      const hot = data.cpuTempC >= 90;
+      const full = data.diskPercent >= 90 || data.memPercent >= 90;
+      const crit = data.cpuTempC >= 100 || data.diskPercent >= 97 || data.memPercent >= 97;
+      if (pill) pill.className = crit ? "pill crit" : hot || full ? "pill warn" : "pill ok";
       setText("headnode-status", "ONLINE");
-      setText("headnode-hardware", `Head node · ${data.cpuThreads} threads`);
+      setText("headnode-hardware", data.cpuThreads ? ` · ${data.cpuThreads}t` : "");
       const hours = Math.floor(data.uptimeSeconds / 3600);
-      setText("headnode-uptime", `UP ${Math.floor(hours / 24)}d ${hours % 24}h`);
+      setText("headnode-uptime", `${Math.floor(hours / 24)}d ${hours % 24}h`);
+
       for (const [metric, value] of [["cpu", data.cpuPercent], ["ram", data.memPercent], ["disk", data.diskPercent]]) {
         setText(`headnode-${metric}-value`, value == null ? "--" : Math.round(value));
         setGauge(`.headnode-${metric}`, value ?? 0);
         if (value != null) pushSpark(`.headnode-${metric}`, value);
       }
+
       setTemp(".headnode-cpu", data.cpuTempC);
       setText("headnode-cpu-detail", data.cpuTempC == null ? "-- °C" : `${Math.round(data.cpuTempC)} °C`);
       setText("headnode-ram-detail", `${data.memUsedGb} / ${data.memTotalGb} GiB`);
       setText("headnode-disk-detail", `${data.diskAvailableGb} GiB free`);
       setText("headnode-net", `↓${data.netDownMbps ?? "--"} ↑${data.netUpMbps ?? "--"} Mbps`);
       setText("headnode-updated", `Updated ${new Date(data.updatedAt).toLocaleTimeString([], { hour12: false })}`);
-      const hot = data.cpuTempC >= 90;
-      const full = data.diskPercent >= 90 || data.memPercent >= 90;
+
       state.alerts.set("headnode", {
-        label, order: 33,
-        level: data.cpuTempC >= 100 || data.diskPercent >= 97 || data.memPercent >= 97 ? "red" : hot || full ? "amber" : "off",
+        label,
+        order: 33,
+        level: crit ? "red" : hot || full ? "amber" : "off",
         detail: hot ? `CPU ${Math.round(data.cpuTempC)} °C` : data.diskPercent >= 90 ? "disk nearly full" : full ? "RAM nearly full" : "",
       });
     }
@@ -692,12 +745,12 @@ async function updateHeadnode() {
   renderAnnunciator();
 }
 
+// ==================== HOLD-TO-CONFIRM ACTIONS ====================
 function clearNodeKill(button) {
   if (state.nodeKillTimer) {
     clearTimeout(state.nodeKillTimer);
     state.nodeKillTimer = null;
   }
-
   button.classList.remove("arming");
   state.nodeKillStartedAt = 0;
 }
@@ -729,10 +782,10 @@ async function killNodeProcesses(button) {
 }
 
 function initNodeKillButton() {
-  const buttons = [$("kill-dev-button")].filter(Boolean);
-  if (!buttons.length) return;
+  const button = $("kill-dev-button");
+  if (!button) return;
 
-  const arm = (button) => {
+  const arm = () => {
     if (button.disabled || state.nodeKillTimer) return;
     const holdMs = Number(button.dataset.holdMs || 1250);
     button.style.setProperty("--hold-ms", `${holdMs}ms`);
@@ -742,7 +795,7 @@ function initNodeKillButton() {
     state.nodeKillTimer = setTimeout(() => killNodeProcesses(button), holdMs);
   };
 
-  const disarm = (button) => {
+  const disarm = () => {
     if (!state.nodeKillTimer) return;
     const elapsed = performance.now() - state.nodeKillStartedAt;
     clearNodeKill(button);
@@ -752,13 +805,11 @@ function initNodeKillButton() {
     }
   };
 
-  buttons.forEach((button) => {
-    button.style.setProperty("--hold-ms", `${button.dataset.holdMs || 1250}ms`);
-    button.addEventListener("pointerdown", () => arm(button));
-    button.addEventListener("pointerup", () => disarm(button));
-    button.addEventListener("pointerleave", () => disarm(button));
-    button.addEventListener("pointercancel", () => disarm(button));
-  });
+  button.style.setProperty("--hold-ms", `${button.dataset.holdMs || 1250}ms`);
+  button.addEventListener("pointerdown", arm);
+  button.addEventListener("pointerup", disarm);
+  button.addEventListener("pointerleave", disarm);
+  button.addEventListener("pointercancel", disarm);
 }
 
 function clearSentryResolve(button) {
@@ -766,7 +817,6 @@ function clearSentryResolve(button) {
     clearTimeout(state.sentryResolveTimer);
     state.sentryResolveTimer = null;
   }
-
   button.classList.remove("arming");
   state.sentryResolveStartedAt = 0;
 }
@@ -783,6 +833,8 @@ async function resolveSentryIssues(button) {
       body: "{}",
     });
     if (badge) {
+      state.sentryFeedbackUntil = Date.now() + 4500;
+      badge.hidden = false;
       if (result.ok) {
         badge.textContent = `resolved ${result.resolved}`;
         badge.className = "dev-badge clean";
@@ -793,12 +845,12 @@ async function resolveSentryIssues(button) {
     }
   } catch {
     if (badge) {
+      state.sentryFeedbackUntil = Date.now() + 4500;
+      badge.hidden = false;
       badge.textContent = "failed";
       badge.className = "dev-badge alert";
     }
   } finally {
-    // Give Sentry's search index a beat to catch up before re-polling,
-    // otherwise the badge can flash the old unresolved count right back.
     setTimeout(() => {
       button.classList.remove("busy");
       updateDevCorner();
@@ -831,9 +883,9 @@ function initSentryResolveButton() {
   button.addEventListener("pointercancel", disarm);
 }
 
+// ==================== DEV FEEDS & ANNUNCIATOR ====================
 const DEPLOY_BAD = ["failed", "crashed", "error", "canceled"];
 const DEPLOY_BUSY = ["building", "deploying", "initializing", "redeploying", "queued"];
-
 
 async function updateDevCorner() {
   try {
@@ -841,7 +893,6 @@ async function updateDevCorner() {
     state.quietHours = Boolean(data.quietHours);
     state.quietHoursRange = data.quietHoursRange || "";
 
-    // GitHub KPI on the clock tile
     const github = data.github || {};
     const githubCount = $("github-commits-count");
     if (githubCount) {
@@ -854,19 +905,17 @@ async function updateDevCorner() {
       }
     }
 
-    // Sentry badge + resolve button in the annunciator header
     const sentry = data.sentry || {};
     const sentryBadge = $("sentry-badge");
-    if (sentryBadge) {
+    if (sentryBadge && Date.now() >= state.sentryFeedbackUntil) {
       if (data.quietHours) {
-        sentryBadge.textContent = "sleeping";
-        sentryBadge.className = "dev-badge sleeping";
+        sentryBadge.hidden = true;
       } else if (sentry.ok) {
-        const count = sentry.count ?? 0;
-        sentryBadge.textContent = `${count} unresolved`;
-        sentryBadge.className = "dev-badge " + (count > 0 ? "alert" : "clean");
+        // Count is shown directly inside the Sentry annunciator cell; keep header clean.
+        sentryBadge.hidden = true;
       } else {
-        sentryBadge.textContent = "error";
+        sentryBadge.hidden = false;
+        sentryBadge.textContent = "sentry err";
         sentryBadge.className = "dev-badge alert";
       }
     }
@@ -876,12 +925,10 @@ async function updateDevCorner() {
       resolveButton.disabled = !(sentry.ok && (sentry.count ?? 0) > 0 && !data.quietHours);
     }
 
-    // Deploy cells: one fixed window per Railway project, one for Vercel.
-    // A dead feed gets an amber cell instead of vanishing; missing
-    // credentials just mean that platform isn't monitored.
     [...state.alerts.keys()]
       .filter((key) => key.startsWith("deploy:"))
       .forEach((key) => state.alerts.delete(key));
+
     const railway = data.railway || {};
     if (railway.ok && railway.services?.length) {
       const byProject = new Map();
@@ -896,6 +943,7 @@ async function updateDevCorner() {
     } else if (!data.quietHours && railway.error && !String(railway.error).includes("credentials missing")) {
       state.alerts.set("deploy:railway", { label: "Railway", level: "amber", detail: "feed error", order: 10 });
     }
+
     const vercel = data.vercel || {};
     if (vercel.ok && vercel.projects?.length) {
       state.alerts.set("deploy:vercel", deployCell("vercel", vercel.projects));
@@ -903,13 +951,12 @@ async function updateDevCorner() {
       state.alerts.set("deploy:vercel", { label: "Vercel", level: "amber", detail: "feed error", order: 10 });
     }
 
-    // Sentry cell
     if (sentry.ok) {
       const count = sentry.count ?? 0;
       state.alerts.set("sentry", {
         label: "Sentry",
         level: count > 0 ? "red" : "off",
-        detail: count > 0 ? `${count} unresolved` : "",
+        detail: count > 0 ? `${count} open` : "",
         order: 20,
       });
     } else {
@@ -927,18 +974,18 @@ async function updateDevCorner() {
     if (githubCount) githubCount.textContent = "Offline";
     const sentryBadge = $("sentry-badge");
     if (sentryBadge) {
+      sentryBadge.hidden = false;
       sentryBadge.textContent = "offline";
       sentryBadge.className = "dev-badge alert";
     }
   }
 }
 
-
 async function init() {
   try {
     state.config = await fetchJson("/api/config");
   } catch {
-    // Defaults above keep the screen usable if config loading fails.
+    // Defaults keep the screen usable if config loading fails.
   }
 
   updateClock();

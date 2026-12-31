@@ -4,119 +4,162 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>XENEON Dashboard</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23010302'/%3E%3Ctext x='8' y='44' font-family='monospace' font-size='36' fill='%2339ff14'%3E&gt;_%3C/text%3E%3C/svg%3E">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23060810'/%3E%3Crect x='14' y='14' width='36' height='36' rx='10' fill='none' stroke='%2322d3ee' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%232dd4bf'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
-    <div class="crt-overlay" aria-hidden="true"></div>
     <main class="dashboard" aria-label="XENEON dashboard">
-      <section class="tile spark-tile" aria-label="DGX Sparks">
-        <div class="tile-kicker">DGX Sparks</div>
-        <div id="spark-hosts" class="spark-hosts"></div>
-      </section>
-
-      <section class="tile clock-tile" aria-label="Clock">
-        <div class="clock-accent clock-accent-left">
-          <div class="clock-temp-row">
-            <span id="clock-temp">--</span><span class="clock-temp-sep">/</span><span id="clock-temp-indoor" class="clock-temp-indoor">--</span><span class="clock-accent-deg">°</span>
-          </div>
-          <span id="clock-aqi" class="clock-aqi">AQI --</span>
-        </div>
-        <div class="clock-accent clock-accent-right">
-          <span id="clock-weekday">--</span>
-          <span id="clock-date">--</span>
-        </div>
-        <div class="clock-accent clock-accent-bottom-right">
-          <span id="github-commits-count">--</span>
-          <span class="clock-accent-label">Commits 30d</span>
-        </div>
-        <div class="clock-center-container">
-          <div class="clock-wrap">
-            <span class="clock-main" id="clock-main">--:--</span>
-            <span class="clock-stack">
-              <span id="clock-seconds">--</span>
-              <span id="clock-period">--</span>
-            </span>
-          </div>
-          <div class="clock-countdown" id="count-time">--:--:--</div>
-        </div>
-      </section>
-
-      <section class="tile system-tile" aria-label="System load">
-        <div class="tile-kicker">System</div>
-        <div class="sys-bars">
-          <article class="sys-bar cpu" style="--value: 0; --temp: 0">
-            <div class="sys-bar-label">CPU</div>
-            <div class="sys-bar-tracks">
-              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-              <div class="sys-bar-temp-track"></div>
-            </div>
-            <div class="sys-bar-value"><span id="cpu-value">--</span><small>%</small></div>
-            <div class="sys-bar-detail" id="cpu-detail">-- °C</div>
-          </article>
-          <article class="sys-bar gpu" style="--value: 0; --temp: 0">
-            <div class="sys-bar-label">GPU</div>
-            <div class="sys-bar-tracks">
-              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-              <div class="sys-bar-temp-track"></div>
-            </div>
-            <div class="sys-bar-value"><span id="gpu-value">--</span><small>%</small></div>
-            <div class="sys-bar-detail" id="gpu-detail">-- °C</div>
-          </article>
-          <article class="sys-bar vram" style="--value: 0">
-            <div class="sys-bar-label">VRAM</div>
-            <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-            <div class="sys-bar-value"><span id="vram-value">--</span><small>%</small></div>
-            <div class="sys-bar-detail" id="vram-detail">-- GB</div>
-          </article>
-          <article class="sys-bar ram" style="--value: 0">
-            <div class="sys-bar-label">RAM</div>
-            <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
-            <div class="sys-bar-value"><span id="ram-value">--</span><small>%</small></div>
-            <div class="sys-bar-detail" id="ram-detail">-- GB</div>
-          </article>
-        </div>
-        <div class="system-footer">
-          <div class="node-control">
-            <span id="node-detail">Node: --</span>
-            <div class="node-actions" aria-label="Node process actions">
-              <button id="kill-dev-button" class="danger-button" type="button" data-kill-mode="dev" data-hold-ms="1250">
-                <span class="danger-fill" aria-hidden="true"></span>
-                <span class="danger-label">Kill Node</span>
-              </button>
-            </div>
-            <span id="node-status" class="node-status"></span>
-          </div>
-          <div class="sys-readouts">
-            <span id="net-detail" class="sys-readout"><span class="sys-readout-key">NET</span> ↓-- ↑-- Mbps</span>
-            <span id="nvme-detail" class="sys-readout"><span class="sys-readout-key">NVME</span> -- °C</span>
-          </div>
-        </div>
-      </section>
-
-      <section class="tile dev-tile" aria-label="Annunciator panel">
-        <div class="tile-kicker">Annunciator</div>
-        <div class="annunciator-header">
-          <span id="annunciator-status" class="annunciator-status">--</span>
-          <span class="dev-header-actions">
-            <button id="sentry-resolve-button" class="danger-button resolve-button" type="button" data-hold-ms="1250" disabled>
-              <span class="danger-fill" aria-hidden="true"></span>
-              <span class="danger-label">Resolve All</span>
-            </button>
-            <span id="sentry-badge" class="dev-badge">--</span>
+      <!-- Column 1: DGX Spark Ring -->
+      <section class="tile spark-tile" id="spark-tile" aria-label="DGX Spark Ring">
+        <div class="kicker">
+          <span id="spark-title">DGX Spark Ring</span>
+          <span class="pill ok" id="spark-summary-pill">
+            <i class="dot" aria-hidden="true"></i>
+            <span id="spark-summary-text">Waiting</span>
           </span>
         </div>
-        <div id="annunciator-grid" class="annunciator-grid"></div>
-        <section id="headnode-section" class="headnode-section" aria-label="Head node system monitor">
-          <div class="headnode-header">
-            <span id="headnode-name" class="headnode-title">Head node</span>
-            <span id="headnode-status" class="headnode-status">CONNECTING</span>
+
+        <div id="spark-ring" class="spark-ring-wrap" data-ring-state="idle" data-count="0">
+          <svg class="ring-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <line class="ring-link" x1="45.5" y1="22.5" x2="54.5" y2="22.5" vector-effect="non-scaling-stroke" />
+            <line class="ring-link" x1="45.5" y1="77.5" x2="54.5" y2="77.5" vector-effect="non-scaling-stroke" />
+            <line class="ring-link" x1="22.5" y1="44.5" x2="22.5" y2="55.5" vector-effect="non-scaling-stroke" />
+            <line class="ring-link" x1="77.5" y1="44.5" x2="77.5" y2="55.5" vector-effect="non-scaling-stroke" />
+          </svg>
+          <div class="ring-center-dot" aria-hidden="true"></div>
+          <div id="spark-hosts" class="spark-hosts"></div>
+          <div id="spark-empty" class="spark-empty" hidden>No remote Spark nodes configured</div>
+        </div>
+
+        <div class="card-foot spark-footer">
+          <span>Pool VRAM <b id="spark-vram-pool">--</b></span>
+          <span>Peak <b id="spark-peak-temp">-- °C</b></span>
+        </div>
+      </section>
+
+      <!-- Column 2: Clock + Local Workstation System -->
+      <div class="col-mid">
+        <section class="tile clock-tile" aria-label="Clock">
+          <div class="clock-corner cc-tl">
+            <div class="clock-temp-row">
+              <span id="clock-temp">--</span><span class="clock-temp-sep">/</span><span id="clock-temp-indoor" class="clock-temp-indoor">--</span><span class="clock-accent-deg">°</span>
+            </div>
+            <div id="clock-aqi" class="clock-aqi">AQI --</div>
           </div>
-          <div class="headnode-meta">
-            <span id="headnode-hardware">Homelab head node</span>
-            <span id="headnode-uptime">UP --</span>
+
+          <div class="clock-corner cc-tr">
+            <div id="clock-weekday" class="day-top">--</div>
+            <div id="clock-date" class="date-bot">--</div>
           </div>
+
+          <div class="clock-corner cc-br">
+            <div id="github-commits-count" class="commits-num">--</div>
+            <div class="commits-lbl">Commits · 30d</div>
+          </div>
+
+          <div class="clock-center-container">
+            <div class="clock-wrap">
+              <span class="clock-main" id="clock-main">--:--</span>
+              <span class="clock-stack">
+                <span id="clock-seconds">--</span>
+                <span id="clock-period">--</span>
+              </span>
+            </div>
+            <div class="clock-countdown" id="count-time">--:--:--</div>
+          </div>
+        </section>
+
+        <section class="tile system-tile" aria-label="System load">
+          <div class="kicker">
+            <span>System</span>
+            <span id="nvme-detail" class="pill"><span class="sys-readout-key">NVME</span> -- °C</span>
+          </div>
+
           <div class="sys-bars">
+            <article class="sys-bar cpu" style="--value: 0; --temp: 0">
+              <div class="sys-bar-label">CPU</div>
+              <div class="sys-bar-tracks">
+                <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+                <div class="sys-bar-temp-track"></div>
+              </div>
+              <div class="sys-bar-value"><span id="cpu-value">--</span><small>%</small></div>
+              <div class="sys-bar-detail" id="cpu-detail">-- °C</div>
+            </article>
+
+            <article class="sys-bar gpu" style="--value: 0; --temp: 0">
+              <div class="sys-bar-label">GPU</div>
+              <div class="sys-bar-tracks">
+                <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+                <div class="sys-bar-temp-track"></div>
+              </div>
+              <div class="sys-bar-value"><span id="gpu-value">--</span><small>%</small></div>
+              <div class="sys-bar-detail" id="gpu-detail">-- °C</div>
+            </article>
+
+            <article class="sys-bar vram" style="--value: 0">
+              <div class="sys-bar-label">VRAM</div>
+              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+              <div class="sys-bar-value"><span id="vram-value">--</span><small>%</small></div>
+              <div class="sys-bar-detail" id="vram-detail">-- GB</div>
+            </article>
+
+            <article class="sys-bar ram" style="--value: 0">
+              <div class="sys-bar-label">RAM</div>
+              <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
+              <div class="sys-bar-value"><span id="ram-value">--</span><small>%</small></div>
+              <div class="sys-bar-detail" id="ram-detail">-- GB</div>
+            </article>
+          </div>
+
+          <div class="card-foot system-footer">
+            <div class="node-control">
+              <span id="node-detail">Node: --</span>
+              <div class="node-actions" aria-label="Node process actions">
+                <button id="kill-dev-button" class="danger-button" type="button" data-kill-mode="dev" data-hold-ms="1250">
+                  <span class="danger-fill" aria-hidden="true"></span>
+                  <span class="danger-label">Kill Node</span>
+                </button>
+              </div>
+              <span id="node-status" class="node-status"></span>
+            </div>
+            <div class="sys-readouts">
+              <span id="net-detail" class="sys-readout"><span class="sys-readout-key">NET</span> ↓-- ↑-- Mbps</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Column 3: Annunciator + Head Node -->
+      <div class="col-right">
+        <section class="tile dev-tile" aria-label="Annunciator panel">
+          <div class="kicker ann-kicker">
+            <span>Annunciator</span>
+            <span class="dev-header-actions">
+              <span id="sentry-badge" class="dev-badge" hidden>--</span>
+              <button id="sentry-resolve-button" class="danger-button resolve-button" type="button" data-hold-ms="1250" disabled>
+                <span class="danger-fill" aria-hidden="true"></span>
+                <span class="danger-label">Resolve All</span>
+              </button>
+              <span id="annunciator-status" class="annunciator-status nominal">All Clear</span>
+            </span>
+          </div>
+          <div id="annunciator-grid" class="annunciator-grid"></div>
+        </section>
+
+        <section id="headnode-section" class="tile headnode-section" aria-label="Head node system monitor">
+          <div class="kicker">
+            <span class="headnode-heading">
+              <span id="headnode-name">Head node</span><span class="kicker-sub"> · Head Node</span>
+            </span>
+            <span id="headnode-pill" class="pill">
+              <i class="dot" aria-hidden="true"></i>
+              <span id="headnode-status">CONNECTING</span>
+              <span class="pill-sep" aria-hidden="true">·</span>
+              <span id="headnode-uptime">--</span>
+            </span>
+          </div>
+
+          <div class="sys-bars compact">
             <article class="sys-bar headnode-cpu cpu" style="--value: 0; --temp: 0">
               <div class="sys-bar-label">CPU</div>
               <div class="sys-bar-tracks">
@@ -124,28 +167,32 @@
                 <div class="sys-bar-temp-track"></div>
               </div>
               <div class="sys-bar-value"><span id="headnode-cpu-value">--</span><small>%</small></div>
-              <div id="headnode-cpu-detail" class="sys-bar-detail" title="CPU package / AMD Tctl temperature">-- °C</div>
+              <div class="sys-bar-detail" title="CPU package / AMD Tctl temperature">
+                <span id="headnode-cpu-detail">-- °C</span><span id="headnode-hardware" class="hw-threads"></span>
+              </div>
             </article>
+
             <article class="sys-bar headnode-ram ram" style="--value: 0">
               <div class="sys-bar-label">RAM</div>
               <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
               <div class="sys-bar-value"><span id="headnode-ram-value">--</span><small>%</small></div>
               <div id="headnode-ram-detail" class="sys-bar-detail">-- GiB</div>
             </article>
-            <article class="sys-bar headnode-disk" style="--value: 0">
+
+            <article class="sys-bar headnode-disk disk" style="--value: 0">
               <div class="sys-bar-label" title="Root filesystem (/)">DISK</div>
               <div class="sys-bar-track"><div class="sys-bar-fill"></div></div>
               <div class="sys-bar-value"><span id="headnode-disk-value">--</span><small>%</small></div>
               <div id="headnode-disk-detail" class="sys-bar-detail">-- GiB free</div>
             </article>
           </div>
-          <div class="headnode-footer">
-            <span class="sys-readout-key">NET</span>
-            <span id="headnode-net">↓-- ↑-- Mbps</span>
-            <span id="headnode-updated">Waiting for sample</span>
+
+          <div class="card-foot headnode-footer">
+            <span class="sys-readout"><span class="sys-readout-key">NET</span> <span id="headnode-net">↓-- ↑-- Mbps</span></span>
+            <span id="headnode-updated" class="headnode-updated">Waiting for sample</span>
           </div>
         </section>
-      </section>
+      </div>
     </main>
     <script src="/app.js"></script>
   </body>
