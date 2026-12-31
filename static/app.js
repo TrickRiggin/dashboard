@@ -3,8 +3,6 @@ const state = {
     location: { name: "San Francisco", timezone: "America/Los_Angeles" },
     workday: { start: "09:00", end: "17:00", weekdays: [1, 2, 3, 4, 5] },
   },
-  nodeKillTimer: null,
-  nodeKillStartedAt: 0,
   sentryResolveTimer: null,
   sentryResolveStartedAt: 0,
   sentryFeedbackUntil: 0,
@@ -393,14 +391,18 @@ async function updateSystem() {
     );
     setText("ram-detail", `${system.usedGb ?? "--"} GB`);
 
-    const totalNodeCount = system.nodeProcesses ?? 0;
-    const totalNodeMemory = system.nodeMemoryGb ?? 0;
-    const killableNodeCount = system.killableNodeProcesses ?? totalNodeCount;
-    const devText = killableNodeCount !== totalNodeCount ? ` · Dev ${killableNodeCount}` : "";
-    setText("node-detail", `Node: ${totalNodeCount} procs · ${totalNodeMemory} GB${devText}`);
-    const devButton = $("kill-dev-button");
-    if (devButton && !devButton.classList.contains("busy")) {
-      devButton.disabled = killableNodeCount === 0;
+    const pwrDetail = $("sys-power-detail");
+    if (pwrDetail) {
+      const parts = [];
+      if (system.cpuPowerW != null && Number.isFinite(Number(system.cpuPowerW))) {
+        parts.push(`CPU ${Math.round(Number(system.cpuPowerW))}W`);
+      }
+      if (system.gpuPowerW != null && Number.isFinite(Number(system.gpuPowerW))) {
+        parts.push(`GPU ${Math.round(Number(system.gpuPowerW))}W`);
+      }
+      pwrDetail.innerHTML = parts.length
+        ? `<span class="sys-readout-key">PWR</span> ${parts.join(" · ")}`
+        : `<span class="sys-readout-key">PWR</span> -- W`;
     }
   } catch {
     setText("cpu-detail", "Offline");
@@ -746,72 +748,6 @@ async function updateHeadnode() {
 }
 
 // ==================== HOLD-TO-CONFIRM ACTIONS ====================
-function clearNodeKill(button) {
-  if (state.nodeKillTimer) {
-    clearTimeout(state.nodeKillTimer);
-    state.nodeKillTimer = null;
-  }
-  button.classList.remove("arming");
-  state.nodeKillStartedAt = 0;
-}
-
-async function killNodeProcesses(button) {
-  clearNodeKill(button);
-  button.classList.add("busy");
-  button.disabled = true;
-  const mode = button.dataset.killMode || "dev";
-  setText("node-status", "Killing");
-
-  try {
-    const result = await postJson("/api/node/kill", {
-      headers: { "Content-Type": "application/json", "X-Xeneon-Action": "kill-node" },
-      body: JSON.stringify({ mode }),
-    });
-    const killed = result.killedProcesses ?? 0;
-    setText("node-status", killed === 0 ? "None running" : `Killed ${killed}`);
-    await updateSystem();
-  } catch {
-    setText("node-status", "Failed");
-  } finally {
-    setTimeout(() => {
-      button.disabled = false;
-      button.classList.remove("busy");
-      setText("node-status", "");
-    }, 2200);
-  }
-}
-
-function initNodeKillButton() {
-  const button = $("kill-dev-button");
-  if (!button) return;
-
-  const arm = () => {
-    if (button.disabled || state.nodeKillTimer) return;
-    const holdMs = Number(button.dataset.holdMs || 1250);
-    button.style.setProperty("--hold-ms", `${holdMs}ms`);
-    state.nodeKillStartedAt = performance.now();
-    button.classList.add("arming");
-    setText("node-status", "Hold");
-    state.nodeKillTimer = setTimeout(() => killNodeProcesses(button), holdMs);
-  };
-
-  const disarm = () => {
-    if (!state.nodeKillTimer) return;
-    const elapsed = performance.now() - state.nodeKillStartedAt;
-    clearNodeKill(button);
-    setText("node-status", elapsed > 180 ? "Cancelled" : "");
-    if (elapsed > 180) {
-      setTimeout(() => setText("node-status", ""), 900);
-    }
-  };
-
-  button.style.setProperty("--hold-ms", `${button.dataset.holdMs || 1250}ms`);
-  button.addEventListener("pointerdown", arm);
-  button.addEventListener("pointerup", disarm);
-  button.addEventListener("pointerleave", disarm);
-  button.addEventListener("pointercancel", disarm);
-}
-
 function clearSentryResolve(button) {
   if (state.sentryResolveTimer) {
     clearTimeout(state.sentryResolveTimer);
@@ -991,7 +927,6 @@ async function init() {
   updateClock();
   updateWeather();
   updateSystem();
-  initNodeKillButton();
   initSentryResolveButton();
   updateDevCorner();
   updateSpark();

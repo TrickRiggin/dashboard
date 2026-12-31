@@ -829,32 +829,6 @@ body {
   min-width: 0;
 }
 
-.node-control {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  min-width: 0;
-}
-
-.node-actions {
-  display: flex;
-  align-items: center;
-}
-
-.node-status {
-  font-size: 0.625rem;
-  font-weight: 600;
-  color: var(--warn);
-  white-space: nowrap;
-}
-
-.sys-readouts {
-  display: flex;
-  align-items: center;
-  gap: 0.625rem;
-  white-space: nowrap;
-}
-
 .sys-readout-key {
   color: var(--ink-3);
   font-weight: 600;
